@@ -24,6 +24,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
 interface HttpStreamFetcher {
@@ -38,7 +39,7 @@ data class ExtraPlaylistConfig(
     val xiaomiRegion: String = "all",
     val tclEnabled: Boolean = false,
     val tclRegion: String = "all",
-    val publicIptvEnabled: Boolean = false,
+    val publicIptvEnabled: Boolean = true,
     val publicIptvCountry: String = PublicIptvRepository.DEFAULT_COUNTRY,
     val customPlaylistUrls: List<String> = emptyList()
 ) {
@@ -49,26 +50,53 @@ data class ExtraPlaylistConfig(
 
 class DefaultHttpStreamFetcher : HttpStreamFetcher {
     override fun openStream(url: String): InputStream {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 12_000
-            instanceFollowRedirects = true
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "cnc-tv/1.0 (AndroidTV)")
-            setRequestProperty("Accept-Encoding", "gzip")
+        var currentUrl = url
+        var redirects = 0
+        while (true) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "cnc-tv/1.0 (AndroidTV)")
+                setRequestProperty("Accept-Encoding", "gzip")
+                setRequestProperty("Connection", "close")
+            }
+            val code = conn.responseCode
+            if (code in 301..308 && code != 304 && redirects < MAX_REDIRECTS) {
+                val location = conn.getHeaderField("Location").orEmpty().trim()
+                conn.disconnect()
+                if (location.isNotEmpty()) {
+                    currentUrl = URL(URL(currentUrl), location).toString()
+                    redirects++
+                    continue
+                }
+            }
+            if (code !in 200..299) {
+                conn.disconnect()
+                throw IllegalStateException("HTTP $code for $currentUrl")
+            }
+            val raw = java.io.BufferedInputStream(conn.inputStream, 32 * 1024)
+            val encoding = conn.contentEncoding.orEmpty()
+            val decoded: InputStream = if (encoding.equals("gzip", ignoreCase = true) && !currentUrl.endsWith(".gz", ignoreCase = true)) {
+                GZIPInputStream(raw)
+            } else {
+                raw
+            }
+            return object : java.io.FilterInputStream(decoded) {
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
         }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw IllegalStateException("HTTP $code for $url")
-        }
-        val raw = conn.inputStream
-        val encoding = conn.contentEncoding.orEmpty()
-        return if (encoding.equals("gzip", ignoreCase = true) && !url.endsWith(".gz", ignoreCase = true)) {
-            GZIPInputStream(raw)
-        } else {
-            raw
-        }
+    }
+
+    companion object {
+        private const val MAX_REDIRECTS = 5
     }
 }
 
@@ -116,22 +144,7 @@ class CatalogRepository(
                     }
                 }
             }
-            result.map { it }.let { loaded ->
-                if (loaded.any { it.number >= 10000 }) {
-                    val used = loaded.filter { it.number in 1..9999 }.map { it.number }.toHashSet()
-                    var cursor = 101
-                    loaded.map { ch ->
-                        if (ch.number in 1..9999) ch
-                        else {
-                            while (cursor <= 9999 && !used.add(cursor)) cursor++
-                            val num = if (cursor <= 9999) cursor++ else ch.number
-                            ch.copy(number = num)
-                        }
-                    }.sortedWith(compareBy<Channel> { it.number }.thenBy { it.name })
-                } else {
-                    loaded
-                }
-            }
+            result
         } catch (_: Exception) {
             emptyList()
         }
@@ -142,130 +155,131 @@ class CatalogRepository(
         allowPartial: Boolean = false,
         extraPlaylists: ExtraPlaylistConfig? = null
     ): Result<List<Channel>> {
-        val mergedMap = LinkedHashMap<String, MutableMergedChannel>(1024)
+        val mergedMap = LinkedHashMap<String, MutableMergedChannel>(2048)
         var anyError: Throwable? = null
         var succeededCount = 0
 
-        for (rawManifestUrl in manifestUrls) {
-            val manifestUrl = rawManifestUrl.trim()
-            if (manifestUrl.isEmpty()) continue
-            try {
-                val addonBase = deriveAddonBase(manifestUrl)
-                val manifestText = fetcher.openStream(manifestUrl).use {
-                    it.bufferedReader(Charsets.UTF_8).readText()
-                }
-                val manifestJson = JSONObject(manifestText)
-                val catalogsArr = manifestJson.optJSONArray("catalogs") ?: continue
+        val hasExtras = extraPlaylists != null && extraPlaylists.hasAnyEnabled()
+        // Kick off extra playlists AND Jio channel index in parallel with manifest fetch
+        // so full app refresh (including heavy 20k playlists) completes well within 20 seconds.
+        val parallelExec = Executors.newFixedThreadPool(2)
+        val extrasFuture = if (hasExtras) {
+            parallelExec.submit(Callable<List<ParsedM3uChannel>> {
+                try { fetchExtraPlaylists(extraPlaylists!!) } catch (_: Throwable) { emptyList() }
+            })
+        } else null
+        val jioFuture = parallelExec.submit(Callable<Map<String, JioMeta>> {
+            try { fetchJioNumberIndex() } catch (_: Throwable) { emptyMap() }
+        })
 
-                for (i in 0 until catalogsArr.length()) {
-                    val catObj = catalogsArr.optJSONObject(i) ?: continue
-                    if (catObj.optString("type", "") != "tv") continue
-                    val catalogId = catObj.optString("id", "").trim()
-                    if (catalogId.isEmpty()) continue
+        try {
+            for (rawManifestUrl in manifestUrls) {
+                val manifestUrl = rawManifestUrl.trim()
+                if (manifestUrl.isEmpty()) continue
+                try {
+                    val addonBase = deriveAddonBase(manifestUrl)
+                    val manifestText = fetcher.openStream(manifestUrl).use {
+                        it.bufferedReader(Charsets.UTF_8).readText()
+                    }
+                    val manifestJson = JSONObject(manifestText)
+                    val catalogsArr = manifestJson.optJSONArray("catalogs") ?: continue
 
-                    val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
-                    fetcher.openStream(catalogUrl).use { stream ->
-                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 32 * 1024).use { reader ->
-                            streamMetasArray(reader) { metaObj ->
-                                ingestMeta(metaObj, addonBase, mergedMap)
+                    for (i in 0 until catalogsArr.length()) {
+                        val catObj = catalogsArr.optJSONObject(i) ?: continue
+                        if (catObj.optString("type", "") != "tv") continue
+                        val catalogId = catObj.optString("id", "").trim()
+                        if (catalogId.isEmpty()) continue
+
+                        val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
+                        fetcher.openStream(catalogUrl).use { stream ->
+                            BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 64 * 1024).use { reader ->
+                                streamMetasArray(reader) { metaObj ->
+                                    ingestMeta(metaObj, addonBase, mergedMap)
+                                }
                             }
                         }
                     }
-                }
-                succeededCount++
-            } catch (t: Throwable) {
-                anyError = t
-            }
-        }
-
-        val hasExtras = extraPlaylists != null && extraPlaylists.hasAnyEnabled()
-        if (anyError != null && !allowPartial) {
-            return Result.failure(anyError)
-        }
-        if (hasExtras) {
-            ingestExtraPlaylists(extraPlaylists!!, mergedMap)
-        }
-        if (anyError != null && ((succeededCount == 0 && !hasExtras) || mergedMap.isEmpty())) {
-            return Result.failure(anyError)
-        }
-
-        if (mergedMap.isEmpty()) {
-            return Result.failure(anyError ?: IllegalStateException("No channels returned from manifest"))
-        }
-
-        val jioExecutor = Executors.newSingleThreadExecutor()
-        val jioFuture = jioExecutor.submit(Callable { fetchJioNumberIndex() })
-        val jioIndex = try {
-            jioFuture.get()
-        } catch (_: Throwable) {
-            emptyMap()
-        } finally {
-            jioExecutor.shutdownNow()
-        }
-        val usedNumbers = HashSet<Int>(mergedMap.size)
-        val matchedNumbers = HashMap<String, Int>(mergedMap.size)
-        var maxMatched = 0
-
-        for ((normKey, m) in mergedMap) {
-            val jioMeta = lookupJioMeta(m.name, jioIndex)
-            if (jioMeta != null && jioMeta.orderNumber in 1..9999 && usedNumbers.add(jioMeta.orderNumber)) {
-                matchedNumbers[normKey] = jioMeta.orderNumber
-                if (jioMeta.orderNumber > maxMatched) maxMatched = jioMeta.orderNumber
-                if (!jioMeta.language.isNullOrBlank() &&
-                    ((m.languages.size == 1 && m.languages.first() == "Others") || !classifier.hasExactRule(m.name))
-                ) {
-                    m.languages.clear()
-                    m.languages.add(jioMeta.language)
+                    succeededCount++
+                } catch (t: Throwable) {
+                    anyError = t
                 }
             }
-        }
 
-        var fallbackCursor = if (maxMatched in 1 until 9999) maxOf(maxMatched + 1, 5000) else 101
-        val channels = mergedMap.entries.map { (normKey, m) ->
-            val chNumber = matchedNumbers[normKey] ?: run {
-                var candidate = fallbackCursor
-                var found = -1
-                // Search 4-digit range first (fallbackCursor..9999), then 101..9999
-                while (candidate <= 9999) {
-                    if (usedNumbers.add(candidate)) {
-                        found = candidate
-                        fallbackCursor = if (candidate < 9999) candidate + 1 else 101
-                        break
+            if (anyError != null && !allowPartial) {
+                return Result.failure(anyError)
+            }
+            if (extrasFuture != null) {
+                val extras = try {
+                    extrasFuture.get(18, TimeUnit.SECONDS)
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                for (ch in extras) {
+                    ingestParsedM3uChannel(ch, mergedMap)
+                }
+            }
+            if (anyError != null && ((succeededCount == 0 && !hasExtras) || mergedMap.isEmpty())) {
+                return Result.failure(anyError)
+            }
+
+            if (mergedMap.isEmpty()) {
+                return Result.failure(anyError ?: IllegalStateException("No channels returned from manifest"))
+            }
+
+            val jioIndex = try {
+                jioFuture.get(6, TimeUnit.SECONDS)
+            } catch (_: Throwable) {
+                emptyMap()
+            }
+            val usedNumbers = HashSet<Int>(mergedMap.size)
+            val matchedNumbers = HashMap<String, Int>(mergedMap.size)
+            var maxMatched = 0
+
+            for ((normKey, m) in mergedMap) {
+                val jioMeta = lookupJioMeta(m.name, jioIndex)
+                if (jioMeta != null && jioMeta.orderNumber in 1..MAX_CHANNEL_NUMBER && usedNumbers.add(jioMeta.orderNumber)) {
+                    matchedNumbers[normKey] = jioMeta.orderNumber
+                    if (jioMeta.orderNumber > maxMatched) maxMatched = jioMeta.orderNumber
+                    if (!jioMeta.language.isNullOrBlank() &&
+                        ((m.languages.size == 1 && m.languages.first() == "Others") || !classifier.hasExactRule(m.name))
+                    ) {
+                        m.languages.clear()
+                        m.languages.add(jioMeta.language)
                     }
-                    candidate++
                 }
-                if (found < 0) {
-                    candidate = 101
-                    while (candidate <= 9999) {
-                        if (usedNumbers.add(candidate)) {
-                            found = candidate
-                            fallbackCursor = candidate + 1
-                            break
-                        }
+            }
+
+            var fallbackCursor = if (maxMatched in 1 until MAX_CHANNEL_NUMBER) maxOf(maxMatched + 1, 5000) else 101
+            val channels = mergedMap.entries.map { (normKey, m) ->
+                val chNumber = matchedNumbers[normKey] ?: run {
+                    var candidate = fallbackCursor
+                    while (candidate <= MAX_CHANNEL_NUMBER && !usedNumbers.add(candidate)) {
                         candidate++
                     }
+                    if (candidate > MAX_CHANNEL_NUMBER) {
+                        candidate = 1
+                        while (!usedNumbers.add(candidate)) candidate++
+                    }
+                    fallbackCursor = (candidate + 1).coerceAtMost(MAX_CHANNEL_NUMBER)
+                    candidate
                 }
-                if (found < 0) {
-                    candidate = 1
-                    while (!usedNumbers.add(candidate)) candidate++
-                    found = candidate
-                }
-                found
-            }
-            Channel(
-                number = chNumber,
-                name = m.name,
-                normalizedName = m.normalizedName,
-                category = m.category,
-                languages = m.languages.toList(),
-                isHd = m.isHd,
-                poster = m.poster,
-                sources = m.sources.toList()
-            )
-        }.sortedWith(compareBy<Channel> { it.number }.thenBy { it.name })
+                Channel(
+                    number = chNumber,
+                    name = m.name,
+                    normalizedName = m.normalizedName,
+                    category = m.category,
+                    languages = m.languages.toList(),
+                    isHd = m.isHd,
+                    poster = m.poster,
+                    sources = m.sources.toList()
+                )
+            }.sortedWith(compareBy<Channel> { it.number }.thenBy { it.name })
 
-        saveCacheAtomically(channels)
-        return Result.success(channels)
+            saveCacheAtomically(channels)
+            return Result.success(channels)
+        } finally {
+            parallelExec.shutdownNow()
+        }
     }
 
     private data class JioMeta(val orderNumber: Int, val language: String?)
@@ -300,9 +314,9 @@ class CatalogRepository(
                 val orderNum = obj.optInt("channel_order", 0)
                 val stb = obj.optInt("stbChannelNumber", 0)
                 val num = when {
-                    channelId in 1..9999 -> channelId
-                    orderNum in 1..9999 -> orderNum
-                    stb in 1..9999 -> stb
+                    channelId in 1..MAX_CHANNEL_NUMBER -> channelId
+                    orderNum in 1..MAX_CHANNEL_NUMBER -> orderNum
+                    stb in 1..MAX_CHANNEL_NUMBER -> stb
                     else -> 0
                 }
                 if (name.isEmpty() || num <= 0) continue
@@ -397,10 +411,7 @@ class CatalogRepository(
         }
     }
 
-    private fun ingestExtraPlaylists(
-        config: ExtraPlaylistConfig,
-        mergedMap: LinkedHashMap<String, MutableMergedChannel>
-    ) {
+    private fun fetchExtraPlaylists(config: ExtraPlaylistConfig): List<ParsedM3uChannel> {
         val tasks = ArrayList<Callable<List<ParsedM3uChannel>>>(6)
         if (config.zeeEnabled) {
             tasks.add(Callable {
@@ -429,17 +440,18 @@ class CatalogRepository(
         }
         if (config.customPlaylistUrls.isNotEmpty()) {
             tasks.add(Callable {
-                try { CustomPlaylistRepository(fetcher).fetchAll(config.customPlaylistUrls) } catch (_: Throwable) { emptyList() }
+                try { CustomPlaylistRepository(fetcher).fetchAll(config.customPlaylistUrls, timeoutSeconds = 16L) } catch (_: Throwable) { emptyList() }
             })
         }
-        if (tasks.isEmpty()) return
+        if (tasks.isEmpty()) return emptyList()
 
-        // Download and parse all enabled playlists concurrently for fast sync response
+        // Download and parse all enabled playlists concurrently with a strict 18s ceiling
         val pool = Executors.newFixedThreadPool(tasks.size.coerceAtMost(6))
-        val extras = ArrayList<ParsedM3uChannel>(512)
+        val extras = ArrayList<ParsedM3uChannel>(2048)
         try {
-            val futures = pool.invokeAll(tasks)
+            val futures = pool.invokeAll(tasks, 18L, TimeUnit.SECONDS)
             for (f in futures) {
+                if (f.isCancelled) continue
                 try {
                     extras.addAll(f.get())
                 } catch (_: Throwable) {
@@ -449,9 +461,7 @@ class CatalogRepository(
         } finally {
             pool.shutdownNow()
         }
-        for (ch in extras) {
-            ingestParsedM3uChannel(ch, mergedMap)
-        }
+        return extras
     }
 
     private fun ingestParsedM3uChannel(
@@ -733,6 +743,26 @@ class CatalogRepository(
     }
 
     companion object {
+        const val MAX_CHANNEL_NUMBER = 999_999
+
+        /**
+         * Preserves provider/Jio channel ordering while assigning contiguous numbers
+         * 1, 2, 3, ..., N with zero gaps. Non-positive entries (e.g. live events with number 0)
+         * are kept unchanged.
+         */
+        fun renumberSequentially(channels: List<Channel>): List<Channel> {
+            if (channels.isEmpty()) return emptyList()
+            val sorted = channels.sortedWith(
+                compareBy<Channel> { if (it.number > 0) 0 else 1 }
+                    .thenBy { it.number }
+                    .thenBy { it.name.lowercase() }
+                    .thenBy { it.normalizedName }
+            )
+            var nextNum = 1
+            return sorted.map { ch ->
+                if (ch.number > 0) ch.copy(number = nextNum++) else ch
+            }
+        }
         const val JIO_V30_CHANNEL_LIST_URL =
             "https://jiotv.data.cdn.jio.com/apis/v3.0/getMobileChannelList/get/?os=android&devicetype=phone&usertype=tvYR7NSNn7rymo3F"
         private const val JIO_CACHE_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L

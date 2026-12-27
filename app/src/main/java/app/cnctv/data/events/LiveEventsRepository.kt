@@ -852,7 +852,7 @@ class LiveEventsRepository(
 
         fun formatStartTime(startTimeMs: Long): String {
             if (startTimeMs <= 0L) return "TBD"
-            return SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(startTimeMs))
+            return SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(startTimeMs))
         }
 
         fun formatCountdown(event: LiveEvent, nowMs: Long = System.currentTimeMillis()): String {

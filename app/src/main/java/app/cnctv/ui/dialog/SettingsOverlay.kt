@@ -13,7 +13,9 @@ import android.view.KeyEvent
 import android.view.View
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
+import android.view.inputmethod.EditorInfo
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import app.cnctv.R
@@ -44,9 +46,12 @@ class SettingsOverlay(
     private val onOpacityChanged: (Int) -> Unit,
     private val onBlurChanged: (Int) -> Unit,
     private val onThemeStyleChanged: (Boolean) -> Unit = {},
+    private val onSequentialNumbersChanged: (Boolean) -> Unit = {},
     private val onFailoverChanged: (Boolean) -> Unit = {},
     private val onToggleChameleon: () -> Unit,
     private val onOpenDonate: () -> Unit,
+    private val onOpenThemeSwitcher: () -> Unit = {},
+    private val onToast: (String) -> Unit = {},
     private val onClearCache: () -> Unit,
     private val onClose: () -> Unit
 ) {
@@ -117,16 +122,16 @@ class SettingsOverlay(
     }
 
     fun applyAccent(color: Int) {
-        val glass = settings.liquidGlassEnabled
+        val glass = settings.effectiveLiquidGlass()
         adapter.setAccentColor(color)
         adapter.setLiquidGlass(glass)
         val r = 14f * context.resources.displayMetrics.density
         backBtn.background = AccentStyler.pillBackground(color, r, liquidGlass = glass)
     }
 
-    fun applyTheme(liquidGlass: Boolean, opacityPercent: Int) {
+    fun applyTheme(liquidGlass: Boolean, opacityPercent: Int, accentColor: Int? = null) {
         adapter.setLiquidGlass(liquidGlass)
-        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlass)
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlass, accentColor)
     }
 
     fun isVisible(): Boolean = rootView.visibility == View.VISIBLE
@@ -334,8 +339,8 @@ class SettingsOverlay(
                     SimplePillItem(
                         "open_custom_playlists",
                         "Custom Playlists (M3U)",
-                        if (settings.customPlaylistUrls.isNotEmpty()) {
-                            "Enabled (${settings.customPlaylistUrls.size}/10)"
+                        if (settings.customPlaylists.isNotEmpty()) {
+                            "Enabled (${settings.customPlaylists.size}/10)"
                         } else {
                             "Disabled"
                         },
@@ -543,47 +548,66 @@ class SettingsOverlay(
             }
             Page.CUSTOM_PLAYLISTS -> {
                 headerTitle.text = "Custom Playlists"
-                val saved = settings.customPlaylistUrls
+                val saved = settings.customPlaylists
+                val max = app.cnctv.data.playlist.CustomPlaylistValidator.MAX_PLAYLISTS
+                val atMax = saved.size >= max
                 buildList {
-                    add(
-                        SimplePillItem(
-                            "edit_custom_playlists",
-                            "Add Playlist URL",
-                            "${saved.size}/10",
-                            "Add any HTTP/HTTPS M3U or M3U8 IPTV playlist link. Up to 10 playlists are supported."
-                        )
-                    )
-                    saved.forEachIndexed { idx, url ->
+                    if (atMax) {
                         add(
                             SimplePillItem(
-                                "open_custom_detail:$idx",
-                                url.substringAfter("://").take(42),
-                                "Manage",
-                                "Open options to edit, refresh, or remove:\n\n$url"
+                                id = "custom_max_reached",
+                                title = "Add Playlist URL",
+                                value = "${saved.size}/$max",
+                                detailHint = app.cnctv.data.playlist.CustomPlaylistValidator.MAX_REACHED_MESSAGE,
+                                subtitle = app.cnctv.data.playlist.CustomPlaylistValidator.MAX_REACHED_MESSAGE,
+                                enabled = false
+                            )
+                        )
+                    } else {
+                        add(
+                            SimplePillItem(
+                                id = "edit_custom_playlists",
+                                title = "Add Playlist URL",
+                                value = "${saved.size}/$max",
+                                detailHint = "Add a named HTTP/HTTPS M3U or M3U8 playlist link (up to $max playlists)."
+                            )
+                        )
+                    }
+                    saved.forEachIndexed { idx, entry ->
+                        add(
+                            SimplePillItem(
+                                id = "open_custom_detail:$idx",
+                                title = entry.name,
+                                value = "Manage",
+                                detailHint = "Press OK to edit, refresh, or delete ${entry.name}\n\n${entry.url}",
+                                subtitle = entry.url
                             )
                         )
                     }
                     if (saved.isNotEmpty()) {
                         add(
                             SimplePillItem(
-                                "refresh_now_playlists",
-                                "Refresh Custom Playlists",
-                                "",
-                                "Immediately re-fetch all saved custom M3U/M3U8 playlists."
+                                id = "refresh_now_playlists",
+                                title = "Refresh Custom Playlists",
+                                value = "",
+                                detailHint = "Immediately re-fetch all saved custom M3U/M3U8 playlists."
                             )
                         )
                     }
                 }
             }
             Page.CUSTOM_PLAYLIST_DETAIL -> {
-                headerTitle.text = "Manage Playlist"
-                val url = settings.customPlaylistUrls.getOrNull(selectedCustomPlaylistIdx).orEmpty()
+                val entry = settings.customPlaylists.getOrNull(selectedCustomPlaylistIdx)
+                headerTitle.text = entry?.name ?: "Manage Playlist"
+                val url = entry?.url.orEmpty()
+                headerSubtitle.text = url
+                headerSubtitle.visibility = if (url.isNotBlank()) View.VISIBLE else View.GONE
                 listOf(
                     SimplePillItem(
                         "custom_detail_edit",
-                        "Edit Playlist URL",
+                        "Edit Playlist",
                         "",
-                        "Update this playlist link and re-sync:\n\n$url"
+                        "Update the name or URL for this playlist and re-sync:\n\n$url"
                     ),
                     SimplePillItem(
                         "refresh_now_playlists",
@@ -593,9 +617,9 @@ class SettingsOverlay(
                     ),
                     SimplePillItem(
                         "custom_detail_remove",
-                        "Remove Playlist",
+                        "Delete Playlist",
                         "",
-                        "Delete this playlist URL and remove its channels from your guide:\n\n$url"
+                        "Delete this playlist and remove its channels from your guide:\n\n$url"
                     )
                 )
             }
@@ -603,10 +627,7 @@ class SettingsOverlay(
                 headerTitle.text = "Display & Navigation"
                 val hiddenCount = settings.excludedLanguages.size
                 val timeoutLabel = if (settings.bannerTimeoutSeconds == 0) "Never" else "${settings.bannerTimeoutSeconds}s"
-                val accentName = AccentStyler.PRESETS.firstOrNull {
-                    it.hex.equals(settings.accentColorHex, ignoreCase = true)
-                }?.name ?: "Ocean Blue"
-                listOfNotNull(
+                listOf(
                     SimplePillItem(
                         "open_hidden_langs",
                         "Hidden Languages",
@@ -632,31 +653,28 @@ class SettingsOverlay(
                         "How long the bottom channel popup stays visible before auto-hiding (3s, 5s, 8s, 10s, 15s, or Never)."
                     ),
                     SimplePillItem(
-                        "open_accent",
-                        "Accent Color",
-                        accentName,
-                        "Change the focus highlight color used across TV Guide, Channel List, Banner, and Settings."
+                        "sequential_numbers",
+                        "Sequential Channel Numbers",
+                        if (settings.sequentialChannelNumbers) "Enabled" else "Disabled",
+                        "When Enabled, channels are numbered continuously 1, 2, 3, 4, 5… with no number gaps."
                     ),
                     SimplePillItem(
-                        "theme_style",
-                        "Theme Style",
-                        if (settings.liquidGlassEnabled) "Liquid Glass" else "Classic Dark",
-                        "Switch between the translucent frosted Liquid Glass theme and the Classic Dark overlay style."
+                        "open_theme_switcher",
+                        "Custom Theme Switcher",
+                        if (!settings.customThemeEnabled) {
+                            "Off (Default)"
+                        } else {
+                            app.cnctv.ui.ThemePresets.matchingPreset(
+                                app.cnctv.ui.ThemeDraft(
+                                    settings.accentColorHex,
+                                    settings.liquidGlassEnabled,
+                                    settings.bgOpacityPercent,
+                                    settings.overlayBlurRadius
+                                )
+                            )?.name ?: "Custom"
+                        },
+                        "Open the dedicated Appearance Studio with ON/OFF switch, live preview, curated themes, custom hex colors, surface finish, opacity, and blur."
                     ),
-                    SimplePillItem(
-                        "bg_opacity",
-                        "Background Opacity",
-                        "${settings.bgOpacityPercent}%",
-                        "Adjust the transparency of menus, channel banners, and overlay backgrounds (0% to 100%)."
-                    ),
-                    if (isBlurSupported(context)) {
-                        SimplePillItem(
-                            "overlay_blur",
-                            "Overlay Blur",
-                            blurLabel(settings.overlayBlurRadius),
-                            "GPU blur behind overlays (Off, Low, Medium, High). Keep Off on low-end devices."
-                        )
-                    } else null,
                     SimplePillItem(
                         "chameleon",
                         "Launcher Identity",
@@ -894,21 +912,21 @@ class SettingsOverlay(
             }
             item.id.startsWith("open_custom_detail:") -> {
                 val idx = item.id.removePrefix("open_custom_detail:").toIntOrNull()
-                if (idx != null && idx in settings.customPlaylistUrls.indices) {
+                if (idx != null && idx in settings.customPlaylists.indices) {
                     selectedCustomPlaylistIdx = idx
                     navigateTo(Page.CUSTOM_PLAYLIST_DETAIL)
                 }
             }
-            item.id == "custom_detail_edit" -> showCustomPlaylistsDialog()
-            item.id == "custom_detail_remove" -> {
-                val list = settings.customPlaylistUrls.toMutableList()
-                if (selectedCustomPlaylistIdx in list.indices) {
-                    list.removeAt(selectedCustomPlaylistIdx)
-                    settings.customPlaylistUrls = list
-                    selectedCustomPlaylistIdx = -1
-                    navigateTo(Page.CUSTOM_PLAYLISTS)
-                    onPlaylistsChanged()
+            item.id == "custom_max_reached" -> {
+                onToast(app.cnctv.data.playlist.CustomPlaylistValidator.MAX_REACHED_MESSAGE)
+            }
+            item.id == "custom_detail_edit" -> {
+                if (selectedCustomPlaylistIdx in settings.customPlaylists.indices) {
+                    showCustomPlaylistEntryDialog(editingIndex = selectedCustomPlaylistIdx)
                 }
+            }
+            item.id == "custom_detail_remove" -> {
+                showDeleteCustomPlaylistConfirm(selectedCustomPlaylistIdx)
             }
             item.id == "refresh_zee_tokens" -> onRefreshZeeTokens()
             item.id == "toggle_zee" -> {
@@ -960,15 +978,17 @@ class SettingsOverlay(
                 renderPage(Page.PUBLIC_IPTV, resetFocus = false)
                 onPlaylistsChanged()
             }
-            item.id == "edit_custom_playlists" -> showCustomPlaylistsDialog()
+            item.id == "edit_custom_playlists" -> {
+                if (settings.customPlaylists.size >= app.cnctv.data.playlist.CustomPlaylistValidator.MAX_PLAYLISTS) {
+                    onToast(app.cnctv.data.playlist.CustomPlaylistValidator.MAX_REACHED_MESSAGE)
+                } else {
+                    showCustomPlaylistEntryDialog(editingIndex = null)
+                }
+            }
             item.id.startsWith("remove_custom:") -> {
                 val idx = item.id.removePrefix("remove_custom:").toIntOrNull()
-                val list = settings.customPlaylistUrls.toMutableList()
-                if (idx != null && idx in list.indices) {
-                    list.removeAt(idx)
-                    settings.customPlaylistUrls = list
-                    renderPage(Page.CUSTOM_PLAYLISTS, resetFocus = false)
-                    onPlaylistsChanged()
+                if (idx != null && idx in settings.customPlaylists.indices) {
+                    showDeleteCustomPlaylistConfirm(idx)
                 }
             }
             item.id == "refresh_now_playlists" -> onPlaylistsChanged()
@@ -994,14 +1014,26 @@ class SettingsOverlay(
                 settings.bannerTimeoutSeconds = TIMEOUT_STEPS[(idx + 1) % TIMEOUT_STEPS.size]
                 renderPage(Page.DISPLAY, resetFocus = false)
             }
+            item.id == "sequential_numbers" -> {
+                val next = !settings.sequentialChannelNumbers
+                settings.sequentialChannelNumbers = next
+                onSequentialNumbersChanged(next)
+                renderPage(Page.DISPLAY, resetFocus = false)
+            }
+            item.id == "open_theme_switcher" -> {
+                hide()
+                onOpenThemeSwitcher()
+            }
             item.id == "open_accent" -> navigateTo(Page.ACCENT_COLOR)
             item.id == "theme_style" -> {
+                settings.customThemeEnabled = true
                 val next = !settings.liquidGlassEnabled
                 settings.liquidGlassEnabled = next
                 onThemeStyleChanged(next)
                 renderPage(Page.DISPLAY, resetFocus = false)
             }
             item.id == "bg_opacity" -> {
+                settings.customThemeEnabled = true
                 val idx = OPACITY_STEPS.indexOf(settings.bgOpacityPercent)
                 settings.bgOpacityPercent = OPACITY_STEPS[(idx + 1) % OPACITY_STEPS.size]
                 onOpacityChanged(settings.bgOpacityPercent)
@@ -1009,6 +1041,7 @@ class SettingsOverlay(
             }
             item.id == "overlay_blur" -> {
                 if (isBlurSupported(context)) {
+                    settings.customThemeEnabled = true
                     val idx = BLUR_STEPS.indexOf(settings.overlayBlurRadius)
                     settings.overlayBlurRadius = BLUR_STEPS[(idx + 1) % BLUR_STEPS.size]
                     onBlurChanged(settings.overlayBlurRadius)
@@ -1105,6 +1138,7 @@ class SettingsOverlay(
             }
             item.id.startsWith("accent:") -> {
                 val hex = item.id.removePrefix("accent:")
+                settings.customThemeEnabled = true
                 settings.accentColorHex = hex
                 val color = AccentStyler.parseColor(hex)
                 applyAccent(color)
@@ -1218,39 +1252,115 @@ class SettingsOverlay(
         if (settings.xiaomiTvPlusEnabled) count++
         if (settings.tclChannelEnabled) count++
         if (settings.publicIptvEnabled) count++
-        count += settings.customPlaylistUrls.size
+        count += settings.customPlaylists.size
         return count
     }
 
-    private fun showCustomPlaylistsDialog() {
-        val input = EditText(context).apply {
-            setText(settings.customPlaylistUrls.joinToString("\n"))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            hint = "https://example.com/playlist.m3u8"
-            minLines = 3
-            maxLines = 8
-            setPadding(36, 24, 36, 24)
+    private fun showCustomPlaylistEntryDialog(editingIndex: Int?) {
+        val currentList = settings.customPlaylists
+        val existingEntry = editingIndex?.let { currentList.getOrNull(it) }
+        val isEdit = existingEntry != null
+        val d = context.resources.displayMetrics.density
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22f * d).toInt(), (14f * d).toInt(), (22f * d).toInt(), (6f * d).toInt())
         }
-        AlertDialog.Builder(context)
-            .setTitle("Custom M3U URLs (max 10, one per line)")
-            .setView(input)
-            .setPositiveButton("Save & Sync") { _, _ ->
-                val urls = input.text.toString().lines()
-                    .map { it.trim() }
-                    .filter {
-                        it.startsWith("http://", ignoreCase = true) ||
-                            it.startsWith("https://", ignoreCase = true)
+
+        val nameLabel = TextView(context).apply {
+            text = "Playlist Name"
+            textSize = 13f
+            setPadding(0, 0, 0, (4f * d).toInt())
+        }
+        val nameInput = EditText(context).apply {
+            setText(existingEntry?.name.orEmpty())
+            hint = "e.g. Sports IPTV"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+            setSelection(text.length)
+        }
+
+        val urlLabel = TextView(context).apply {
+            text = "Playlist URL (M3U / M3U8)"
+            textSize = 13f
+            setPadding(0, (12f * d).toInt(), 0, (4f * d).toInt())
+        }
+        val urlInput = EditText(context).apply {
+            setText(existingEntry?.url.orEmpty())
+            hint = "https://example.com/playlist.m3u8"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSelection(text.length)
+        }
+
+        container.addView(nameLabel)
+        container.addView(nameInput)
+        container.addView(urlLabel)
+        container.addView(urlInput)
+
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(if (isEdit) "Edit Playlist" else "Add Playlist URL")
+            .setView(container)
+            .setPositiveButton(if (isEdit) "Save Changes" else "Add Playlist", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val latestList = settings.customPlaylists.toMutableList()
+                val validation = app.cnctv.data.playlist.CustomPlaylistValidator.validate(
+                    rawName = nameInput.text.toString(),
+                    rawUrl = urlInput.text.toString(),
+                    existing = latestList,
+                    editingIndex = if (isEdit) editingIndex else null
+                )
+                when (validation) {
+                    is app.cnctv.data.playlist.CustomPlaylistValidation.Invalid -> {
+                        urlInput.error = validation.message
+                        urlInput.requestFocus()
                     }
-                    .distinct()
-                    .take(10)
-                settings.customPlaylistUrls = urls
-                renderPage(Page.CUSTOM_PLAYLISTS, resetFocus = false)
-                onPlaylistsChanged()
+                    is app.cnctv.data.playlist.CustomPlaylistValidation.Valid -> {
+                        val savedEntry = validation.entry
+                        if (isEdit && editingIndex != null && editingIndex in latestList.indices) {
+                            latestList[editingIndex] = savedEntry
+                            settings.customPlaylists = latestList
+                            renderPage(Page.CUSTOM_PLAYLIST_DETAIL, resetFocus = false)
+                            onToast("Updated \"${savedEntry.name}\"")
+                        } else {
+                            latestList.add(savedEntry)
+                            settings.customPlaylists = latestList
+                            renderPage(Page.CUSTOM_PLAYLISTS, resetFocus = false)
+                            onToast("Added \"${savedEntry.name}\" (${latestList.size}/10)")
+                        }
+                        onPlaylistsChanged()
+                        dialog.dismiss()
+                    }
+                }
             }
-            .setNeutralButton("Clear All") { _, _ ->
-                settings.customPlaylistUrls = emptyList()
-                renderPage(Page.CUSTOM_PLAYLISTS, resetFocus = false)
-                onPlaylistsChanged()
+        }
+        dialog.show()
+    }
+
+    private fun showDeleteCustomPlaylistConfirm(index: Int) {
+        val list = settings.customPlaylists.toMutableList()
+        val entry = list.getOrNull(index) ?: return
+        AlertDialog.Builder(context)
+            .setTitle("Delete Playlist?")
+            .setMessage("Remove \"${entry.name}\" from your saved playlists?\n\n${entry.url}")
+            .setPositiveButton("Delete") { _, _ ->
+                val fresh = settings.customPlaylists.toMutableList()
+                val removeIdx = fresh.indexOfFirst { it.url.equals(entry.url, ignoreCase = true) }
+                    .takeIf { it >= 0 } ?: index
+                if (removeIdx in fresh.indices) {
+                    fresh.removeAt(removeIdx)
+                    settings.customPlaylists = fresh
+                    selectedCustomPlaylistIdx = -1
+                    navigateTo(Page.CUSTOM_PLAYLISTS)
+                    onToast("Deleted \"${entry.name}\"")
+                    onPlaylistsChanged()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()

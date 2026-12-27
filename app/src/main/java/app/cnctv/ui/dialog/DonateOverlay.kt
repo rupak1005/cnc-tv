@@ -83,13 +83,14 @@ class DonateOverlay(
         updateTabStyles()
     }
 
-    fun applyTheme(liquidGlassEnabled: Boolean, opacityPercent: Int) {
+    fun applyTheme(liquidGlassEnabled: Boolean, opacityPercent: Int, accentColor: Int? = null) {
         liquidGlass = liquidGlassEnabled
         val d = context.resources.displayMetrics.density
-        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlassEnabled)
+        val resolvedAccent = accentColor ?: this.accentColor
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlassEnabled, resolvedAccent)
         rootView.findViewById<View>(R.id.donateCryptoCard)?.background =
-            AccentStyler.glassCardDrawable(22f * d, (1f * d).toInt().coerceAtLeast(1), liquidGlassEnabled)
-        applyAccent(accentColor)
+            AccentStyler.glassCardDrawable(22f * d, (1f * d).toInt().coerceAtLeast(1), liquidGlassEnabled, resolvedAccent)
+        applyAccent(resolvedAccent)
     }
 
     fun isVisible(): Boolean = rootView.visibility == View.VISIBLE

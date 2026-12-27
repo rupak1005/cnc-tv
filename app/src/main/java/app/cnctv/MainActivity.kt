@@ -76,6 +76,7 @@ import app.cnctv.ui.dialog.LiveEventsOverlay
 import app.cnctv.ui.dialog.NumberPadOverlay
 import app.cnctv.ui.dialog.SettingsOverlay
 import app.cnctv.ui.dialog.SetupOverlay
+import app.cnctv.ui.dialog.ThemeSwitcherOverlay
 import app.cnctv.ui.image.ThumbLoader
 import java.io.File
 import java.text.SimpleDateFormat
@@ -96,6 +97,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         NUM_PAD,
         LIVE_EVENTS,
         SETTINGS,
+        THEME_SWITCHER,
         DONATE,
         SETUP
     }
@@ -176,6 +178,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private lateinit var bannerMetaLine: TextView
     private lateinit var bannerClock: TextView
     private lateinit var btnBannerGuide: ImageView
+    private lateinit var btnBannerNearby: ImageView
     private lateinit var btnBannerQuality: ImageView
     private lateinit var btnBannerAudio: ImageView
     private lateinit var btnBannerResize: ImageView
@@ -193,6 +196,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private lateinit var settingsOverlay: SettingsOverlay
     private lateinit var liveEventsOverlay: LiveEventsOverlay
+    private lateinit var themeSwitcherOverlay: ThemeSwitcherOverlay
     private lateinit var donateOverlay: DonateOverlay
     private lateinit var numberPadOverlay: NumberPadOverlay
     private lateinit var setupOverlay: SetupOverlay
@@ -203,8 +207,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val clockFormat = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+    private val clockFormat = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
 
+    private var rawLoadedChannels: List<Channel> = emptyList()
     private var allChannels: List<Channel> = emptyList()
     private var activeZapList: List<Channel> = emptyList()
     private var searchPreviewResults: List<Channel> = emptyList()
@@ -213,6 +218,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var activeFilterLabel: String = "All"
     private var selectedCategory: String? = null
     private var cameFromLanguagePicker: Boolean = false
+    private var isNearbyList: Boolean = false
+    private var displayedNearbyList: List<Channel> = emptyList()
     private var isSearchMode: Boolean = false
 
     private var uiState: UiState = UiState.TV_GUIDE
@@ -307,7 +314,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         bindViews()
         playerSurface.setSecure(false)
         val initialBlur = SettingsOverlay.isBlurSupported(this) &&
-            settings.overlayBlurRadius > 0 && !isPhonePortrait()
+            settings.effectiveLiquidGlass() &&
+            settings.effectiveBlurRadius() > 0
         playerManager = TvPlayerManager(
             context = this,
             surfaceView = playerSurface,
@@ -324,8 +332,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         setupBannerActions()
         setupSearchInput()
         setupVideoTouchAndGestures()
-        applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
-        applyBackgroundOpacity(settings.bgOpacityPercent)
+        applyAccentTheme(AccentStyler.parseColor(settings.effectiveAccentHex()))
+        applyBackgroundOpacity(settings.effectiveOpacityPercent())
 
         setUiState(if (settings.hasCompletedSetup) UiState.TV_GUIDE else UiState.SETUP)
         applyResponsiveLayout()
@@ -443,6 +451,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         bannerMetaLine = findViewById(R.id.bannerMetaLine)
         bannerClock = findViewById(R.id.bannerClock)
         btnBannerGuide = findViewById(R.id.btnBannerGuide)
+        btnBannerNearby = findViewById(R.id.btnBannerNearby)
         btnBannerQuality = findViewById(R.id.btnBannerQuality)
         btnBannerAudio = findViewById(R.id.btnBannerAudio)
         btnBannerResize = findViewById(R.id.btnBannerResize)
@@ -479,14 +488,26 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 playerManager.updateBufferSettings(settings.bufferPreset, settings.liveDelaySeconds)
                 showToast("Buffer: ${settings.bufferPreset.label} · Delay: ${settings.liveDelaySeconds}s")
             },
-            onAccentChanged = { color -> applyAccentTheme(color) },
-            onOpacityChanged = { pct -> applyBackgroundOpacity(pct) },
-            onBlurChanged = { _ -> updateVideoSurfaceAndBlur() },
+            onAccentChanged = { color ->
+                applyAccentTheme(color)
+                applyBackgroundOpacity(settings.effectiveOpacityPercent())
+            },
+            onOpacityChanged = { pct ->
+                applyBackgroundOpacity(pct)
+            },
+            onBlurChanged = { _ ->
+                updateVideoSurfaceAndBlur()
+                applyBackgroundOpacity(settings.effectiveOpacityPercent())
+            },
             onThemeStyleChanged = { enabled ->
-                applyBackgroundOpacity(settings.bgOpacityPercent)
-                applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
+                applyBackgroundOpacity(settings.effectiveOpacityPercent())
+                applyAccentTheme(AccentStyler.parseColor(settings.effectiveAccentHex()))
                 updateVideoSurfaceAndBlur()
                 showToast(if (enabled) "Theme: Liquid Glass" else "Theme: Classic Dark")
+            },
+            onSequentialNumbersChanged = { enabled ->
+                applyLoadedChannels(rawLoadedChannels, autoTuneIfIdle = false)
+                showToast(if (enabled) "Sequential Channel Numbers: Enabled" else "Sequential Channel Numbers: Disabled")
             },
             onFailoverChanged = { enabled ->
                 playerManager.setAutoFailoverEnabled(enabled)
@@ -495,6 +516,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             },
             onToggleChameleon = { toggleChameleonMode() },
             onOpenDonate = { setUiState(UiState.DONATE) },
+            onOpenThemeSwitcher = { setUiState(UiState.THEME_SWITCHER) },
+            onToast = { msg -> showToast(msg) },
             onClearCache = {
                 thumbLoader.clear(clearDisk = true)
                 File(filesDir, "catalog_cache.json").delete()
@@ -510,6 +533,20 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         donateOverlay = DonateOverlay(
             context = this,
             rootView = findViewById(R.id.donateInclude),
+            onToast = { msg -> showToast(msg) },
+            onClose = { setUiState(UiState.SETTINGS) }
+        )
+
+        themeSwitcherOverlay = ThemeSwitcherOverlay(
+            context = this,
+            rootView = findViewById(R.id.themeSwitcherInclude),
+            settings = settings,
+            onApplyTheme = { _, label ->
+                applyBackgroundOpacity(settings.effectiveOpacityPercent())
+                applyAccentTheme(AccentStyler.parseColor(settings.effectiveAccentHex()))
+                updateVideoSurfaceAndBlur()
+                showToast("Theme applied: $label")
+            },
             onToast = { msg -> showToast(msg) },
             onClose = { setUiState(UiState.SETTINGS) }
         )
@@ -545,7 +582,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             rootView = findViewById(R.id.numPadInclude),
             lookupPreview = { num -> ChannelZapNavigator.findByChannelNumber(allChannels, num) },
             onSubmitNumber = { num -> jumpToChannelNumber(num) },
-            onClose = { setUiState(UiState.BANNER) }
+            onClose = { setUiState(UiState.BANNER) },
+            getMaxDigits = { ChannelZapNavigator.maxDigitsForChannels(allChannels) },
+            getChannelSummary = { ChannelZapNavigator.channelRangeSummary(allChannels) }
         )
 
         setupOverlay = SetupOverlay(
@@ -555,9 +594,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             onAccentPreview = { color -> applyAccentTheme(color) },
             onToast = { msg -> showToast(msg) },
             onComplete = {
-                applyAccentTheme(AccentStyler.parseColor(settings.accentColorHex))
+                applyBackgroundOpacity(settings.effectiveOpacityPercent())
+                applyAccentTheme(AccentStyler.parseColor(settings.effectiveAccentHex()))
+                updateVideoSurfaceAndBlur()
                 onFiltersUpdated()
-                if (settings.manifestUrls.isNotEmpty()) {
+                if (settings.effectiveManifestUrls().isNotEmpty() || settings.buildPlaylistConfig().hasAnyEnabled()) {
                     triggerManifestRefresh(showFeedback = true)
                 }
                 val visible = ChannelZapNavigator.visiblePool(activeZapList, allChannels, settings.excludedLanguages)
@@ -633,6 +674,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 fsLp.marginEnd = margin10
                 btnPortraitFullscreen.layoutParams = fsLp
             }
+        }
+        if (::themeSwitcherOverlay.isInitialized && themeSwitcherOverlay.isVisible()) {
+            themeSwitcherOverlay.syncOrientationLayout()
         }
         updateLoadingCardPosition()
 
@@ -838,7 +882,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun applyAccentTheme(color: Int) {
-        val glass = settings.liquidGlassEnabled
+        val glass = settings.effectiveLiquidGlass()
         menuAdapter.setLiquidGlass(glass)
         channelAdapter.setLiquidGlass(glass)
         trackPickerAdapter.setLiquidGlass(glass)
@@ -854,7 +898,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         val strokePx = (1f * d).roundToInt().coerceAtLeast(1)
         val normalBg = Color.parseColor("#24FFFFFF")
         listOf(
-            btnBannerPrevChannel, btnBannerNextChannel,
+            btnBannerPrevChannel, btnBannerNextChannel, btnBannerNearby,
             btnBannerGuide, btnBannerQuality, btnBannerAudio, btnBannerResize, btnBannerNumPad, btnBannerPip, btnBannerInfo,
             btnBannerPauseResume, btnBannerFav, btnBannerRecord, btnPortraitFullscreen
         ).forEach { btn ->
@@ -868,7 +912,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         val iconTint = AccentStyler.pillTextColor(color)
         listOf(
-            btnBannerPrevChannel, btnBannerNextChannel,
+            btnBannerPrevChannel, btnBannerNextChannel, btnBannerNearby,
             btnBannerGuide, btnBannerQuality, btnBannerAudio, btnBannerResize, btnBannerNumPad, btnBannerPip, btnBannerInfo,
             btnBannerPauseResume, btnPortraitFullscreen
         ).forEach { btn ->
@@ -888,7 +932,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun applyBackgroundOpacity(percent: Int) {
-        val glass = settings.liquidGlassEnabled
+        val glass = settings.effectiveLiquidGlass()
+        val accent = AccentStyler.parseColor(settings.effectiveAccentHex())
         val d = resources.displayMetrics.density
         val strokePx = (1f * d).roundToInt().coerceAtLeast(1)
 
@@ -896,37 +941,42 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             opacityPercent = percent,
             cornerRadiiPx = AccentStyler.uniformRadii(22f * d),
             strokePx = strokePx,
-            liquidGlass = glass
+            liquidGlass = glass,
+            accentColor = accent
         )
         channelListContainer.background = AccentStyler.glassPanelDrawable(
             opacityPercent = percent,
             cornerRadiiPx = AccentStyler.uniformRadii(24f * d),
             strokePx = strokePx,
-            liquidGlass = glass
+            liquidGlass = glass,
+            accentColor = accent
         )
         bannerContainer.background = AccentStyler.glassPanelDrawable(
             opacityPercent = percent,
             cornerRadiiPx = AccentStyler.uniformRadii(24f * d),
             strokePx = strokePx,
-            liquidGlass = glass
+            liquidGlass = glass,
+            accentColor = accent
         )
         trackPickerContainer.background = AccentStyler.glassPanelDrawable(
             opacityPercent = percent,
             cornerRadiiPx = AccentStyler.uniformRadii(20f * d),
             strokePx = strokePx,
-            liquidGlass = glass
+            liquidGlass = glass,
+            accentColor = accent
         )
         portraitBrowserContainer.background = AccentStyler.glassPanelDrawable(
-            opacityPercent = percent.coerceAtLeast(75),
+            opacityPercent = percent,
             cornerRadiiPx = AccentStyler.topRadii(20f * d),
             strokePx = strokePx,
-            liquidGlass = glass
+            liquidGlass = glass,
+            accentColor = accent
         )
-        settingsOverlay.applyTheme(glass, percent)
-        donateOverlay.applyTheme(glass, percent)
-        setupOverlay.applyTheme(glass, percent)
-        numberPadOverlay.applyTheme(glass, percent)
-        liveEventsOverlay.applyTheme(glass, AccentStyler.parseColor(settings.accentColorHex))
+        settingsOverlay.applyTheme(glass, percent, accent)
+        donateOverlay.applyTheme(glass, percent, accent)
+        setupOverlay.applyTheme(glass, percent, accent)
+        numberPadOverlay.applyTheme(glass, percent, accent)
+        liveEventsOverlay.applyTheme(glass, accent, percent)
 
         if (!glass) {
             val alpha = ((percent.coerceIn(0, 100) / 100f) * 255f).roundToInt().coerceIn(0, 255)
@@ -936,9 +986,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             gestureOsd.setBackgroundColor(Color.parseColor("#CC0B0E13"))
             recIndicator.setBackgroundColor(Color.parseColor("#D9B71C1C"))
         } else {
-            toastBadge.setBackgroundResource(R.drawable.bg_glass_osd)
-            digitOsd.setBackgroundResource(R.drawable.bg_glass_osd)
-            gestureOsd.setBackgroundResource(R.drawable.bg_glass_osd)
+            val osdBg = AccentStyler.glassPanelDrawable(
+                opacityPercent = percent.coerceAtLeast(35),
+                cornerRadiiPx = AccentStyler.uniformRadii(14f * d),
+                strokePx = strokePx,
+                liquidGlass = true,
+                accentColor = accent
+            )
+            toastBadge.background = osdBg.constantState?.newDrawable()?.mutate() ?: osdBg
+            digitOsd.background = osdBg.constantState?.newDrawable()?.mutate() ?: osdBg
+            gestureOsd.background = osdBg.constantState?.newDrawable()?.mutate() ?: osdBg
             recIndicator.setBackgroundResource(R.drawable.bg_glass_rec)
         }
     }
@@ -1031,7 +1088,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun setupBannerActions() {
         val bannerButtons = listOf(
-            btnBannerPrevChannel, btnBannerNextChannel,
+            btnBannerPrevChannel, btnBannerNextChannel, btnBannerNearby,
             btnBannerGuide, btnBannerInfo, btnBannerQuality, btnBannerAudio, btnBannerResize,
             btnBannerNumPad, btnBannerPip, btnBannerPauseResume, btnBannerFav, btnBannerRecord
         )
@@ -1053,6 +1110,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         btnBannerGuide.setOnClickListener {
             lastBannerFocusedViewId = it.id
             setUiState(UiState.TV_GUIDE)
+        }
+        btnBannerNearby.setOnClickListener {
+            lastBannerFocusedViewId = it.id
+            openNearbyChannels()
         }
         btnBannerInfo.visibility = View.VISIBLE
         btnBannerInfo.setOnClickListener {
@@ -1339,7 +1400,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun loadCatalogsOnStartup() {
-        showLoadingBackdrop(null, "Loading channels...", showSpinner = true)
+        if (uiState != UiState.SETUP) {
+            showLoadingBackdrop(null, "Loading channels...", showSpinner = true)
+        }
         bgExecutor.execute {
             val cached = repository.loadCachedCatalogs()
             val hasCache = cached.isNotEmpty()
@@ -1373,11 +1436,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     if (manifestSwitched) {
                         onManifestLinksChanged()
                     } else if (hasCache) {
-                        // Defer background refresh until first live frame renders (or 3.5s max) so
-                        // the initial channel gets 100% of Wi-Fi & CPU on Android TV / Fire TV Stick.
+                        // Start automatic background refresh right away so all playlists update within 20s
                         pendingStartupRefresh = true
                         mainHandler.removeCallbacks(startupRefreshRunnable)
-                        mainHandler.postDelayed(startupRefreshRunnable, 3_500L)
+                        mainHandler.postDelayed(startupRefreshRunnable, 500L)
                     } else {
                         triggerManifestRefresh(showFeedback = true, pruneRemovedChannels = true)
                     }
@@ -1416,6 +1478,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private fun clearAllChannelsAndStop(message: String) {
         File(filesDir, "catalog_cache.json").delete()
         playerManager.stopForBackground()
+        rawLoadedChannels = emptyList()
         allChannels = emptyList()
         activeZapList = emptyList()
         currentChannel = null
@@ -1559,7 +1622,21 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun applyLoadedChannels(channels: List<Channel>, autoTuneIfIdle: Boolean) {
-        allChannels = channels
+        rawLoadedChannels = channels
+        val numbered = if (settings.sequentialChannelNumbers) {
+            CatalogRepository.renumberSequentially(channels)
+        } else {
+            channels
+        }
+        allChannels = numbered
+        currentChannel?.let { cur ->
+            numbered.firstOrNull { it.normalizedName == cur.normalizedName }?.let { updated ->
+                if (updated.number != cur.number) {
+                    currentChannel = updated
+                    updateBannerLabels()
+                }
+            }
+        }
         activeZapList = repository.filterChannels(
             channels = allChannels,
             filterMode = activeFilterMode,
@@ -1576,7 +1653,33 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         if (uiState == UiState.CHANNEL_LIST) {
             val hadFocus = channelRecyclerView.focusedChild != null
-            channelAdapter.submit(activeZapList, currentChannel?.normalizedName, settings.favourites)
+            var nearbyTitle: String? = null
+            val listToShow = if (isNearbyList) {
+                val resolved = ChannelZapNavigator.nearbyPoolForSection(
+                    activeList = activeZapList,
+                    allChannels = allChannels,
+                    excludedLanguages = settings.excludedLanguages,
+                    isAllFilter = activeFilterMode is FilterMode.All
+                )
+                nearbyTitle = if (resolved.usedSection) {
+                    "Nearby · $activeFilterLabel · ${resolved.channels.size}"
+                } else {
+                    "Nearby Channels · ${resolved.channels.size}"
+                }
+                resolved.channels.also { displayedNearbyList = it }
+            } else {
+                activeZapList
+            }
+            channelAdapter.submit(
+                newChannels = listToShow,
+                playingName = currentChannel?.normalizedName,
+                favSet = settings.favourites,
+                infiniteScroll = isNearbyList && listToShow.size > 1
+            )
+            if (nearbyTitle != null) {
+                channelListHeader.text = nearbyTitle
+                portraitHeaderTitle.text = nearbyTitle
+            }
             if (hadFocus && !isPhonePortrait()) {
                 val lm = channelRecyclerView.layoutManager as? LinearLayoutManager
                 val focusIdx = (lm?.findFirstVisibleItemPosition() ?: 0).coerceAtLeast(0)
@@ -1744,6 +1847,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             showToast("No channels in $label")
             return
         }
+        isNearbyList = false
+        displayedNearbyList = emptyList()
         activeFilterMode = mode
         activeFilterLabel = label
         activeZapList = list
@@ -1758,10 +1863,49 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         setUiState(UiState.CHANNEL_LIST)
     }
 
+    private fun openNearbyChannels() {
+        val current = currentChannel ?: run {
+            showToast("No active channel")
+            return
+        }
+        val resolved = ChannelZapNavigator.nearbyPoolForSection(
+            activeList = activeZapList,
+            allChannels = allChannels,
+            excludedLanguages = settings.excludedLanguages,
+            isAllFilter = activeFilterMode is FilterMode.All
+        )
+        val nearbyPool = resolved.channels
+        if (nearbyPool.isEmpty()) {
+            showToast("No nearby channels")
+            return
+        }
+        val headerText = if (resolved.usedSection) {
+            "Nearby · $activeFilterLabel · ${nearbyPool.size}"
+        } else {
+            "Nearby Channels · ${nearbyPool.size}"
+        }
+        isNearbyList = true
+        displayedNearbyList = nearbyPool
+        cameFromLanguagePicker = false
+        channelListHeader.text = headerText
+        portraitBackIcon.visibility = View.VISIBLE
+        portraitHeaderTitle.text = headerText
+        portraitSearchContainer.visibility = View.GONE
+        portraitTopEventsContainer.visibility = View.GONE
+        channelAdapter.submit(
+            newChannels = nearbyPool,
+            playingName = current.normalizedName,
+            favSet = settings.favourites,
+            infiniteScroll = nearbyPool.size > 1
+        )
+        updateFilterChipSelection()
+        setUiState(UiState.CHANNEL_LIST)
+    }
+
     private fun updateFilterChipSelection() {
-        chipFilterAll.isSelected = activeFilterMode is FilterMode.All
-        chipFilterFav.isSelected = activeFilterMode is FilterMode.Favourites
-        chipFilterHd.isSelected = activeFilterMode is FilterMode.HdChannels
+        chipFilterAll.isSelected = !isNearbyList && activeFilterMode is FilterMode.All
+        chipFilterFav.isSelected = !isNearbyList && activeFilterMode is FilterMode.Favourites
+        chipFilterHd.isSelected = !isNearbyList && activeFilterMode is FilterMode.HdChannels
     }
 
     private fun onFiltersUpdated() {
@@ -1805,9 +1949,16 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun handleDigitInput(digit: Int) {
-        if (digitBuffer.length >= 4) digitBuffer.setLength(0)
+        val maxDigits = ChannelZapNavigator.maxDigitsForChannels(allChannels)
+        if (digitBuffer.length >= maxDigits) digitBuffer.setLength(0)
         digitBuffer.append(digit)
-        digitOsd.text = "${digitBuffer}_"
+        val typed = digitBuffer.toString().toIntOrNull()
+        val match = typed?.let { ChannelZapNavigator.findByChannelNumber(allChannels, it) }
+        digitOsd.text = if (match != null) {
+            "${digitBuffer}_ · ${match.name}"
+        } else {
+            "${digitBuffer}_"
+        }
         digitOsd.visibility = View.VISIBLE
         mainHandler.removeCallbacks(commitDigitsRunnable)
         mainHandler.postDelayed(commitDigitsRunnable, 2_000L)
@@ -1857,7 +2008,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         btnBannerFav.imageTintList = if (isFav) {
             ColorStateList.valueOf(Color.parseColor("#FF3B30"))
         } else {
-            AccentStyler.pillTextColor(AccentStyler.parseColor(settings.accentColorHex))
+            AccentStyler.pillTextColor(AccentStyler.parseColor(settings.effectiveAccentHex()))
         }
 
         val isRec = recorder.isRecording()
@@ -2048,6 +2199,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
         if (next == UiState.LIVE_EVENTS) liveEventsOverlay.show() else liveEventsOverlay.hide()
         if (next == UiState.SETTINGS) settingsOverlay.show() else settingsOverlay.hide()
+        if (next == UiState.THEME_SWITCHER) themeSwitcherOverlay.show() else themeSwitcherOverlay.hide()
         if (next == UiState.DONATE) donateOverlay.show() else donateOverlay.hide()
         if (next == UiState.NUM_PAD) numberPadOverlay.show() else numberPadOverlay.hide()
         if (next == UiState.SETUP) setupOverlay.show() else setupOverlay.hide()
@@ -2073,20 +2225,64 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
             }
             UiState.CHANNEL_LIST -> {
-                val idx = activeZapList.indexOfFirst { it.normalizedName == currentChannel?.normalizedName }
-                    .coerceAtLeast(0)
+                val targetPos = if (isNearbyList) {
+                    channelAdapter.anchorPositionFor(currentChannel)
+                } else {
+                    activeZapList.indexOfFirst { it.normalizedName == currentChannel?.normalizedName }
+                        .coerceAtLeast(0)
+                }
+                val rowHalfPx = (31f * resources.displayMetrics.density).roundToInt()
                 if (isPhonePortrait()) {
                     portraitRecyclerView.adapter = channelAdapter
-                    (portraitRecyclerView.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(idx, 20)
+                    val lm = portraitRecyclerView.layoutManager as? LinearLayoutManager
+                    val h = portraitRecyclerView.height
+                    val initialOffset = if (isNearbyList) {
+                        val baseH = if (h > 0) h else (560f * resources.displayMetrics.density).roundToInt()
+                        (baseH / 2 - rowHalfPx).coerceAtLeast(0)
+                    } else {
+                        20
+                    }
+                    lm?.scrollToPositionWithOffset(targetPos, initialOffset)
+                    if (isNearbyList && h == 0) {
+                        portraitRecyclerView.post {
+                            if (uiState == UiState.CHANNEL_LIST && isNearbyList && portraitRecyclerView.height > 0) {
+                                lm?.scrollToPositionWithOffset(
+                                    targetPos,
+                                    (portraitRecyclerView.height / 2 - rowHalfPx).coerceAtLeast(0)
+                                )
+                            }
+                        }
+                    }
                 } else {
                     val lm = channelRecyclerView.layoutManager as? LinearLayoutManager
-                    lm?.scrollToPositionWithOffset(idx, 40)
+                    val h = channelRecyclerView.height
+                    val initialOffset = if (isNearbyList) {
+                        val baseH = if (h > 0) h else (420f * resources.displayMetrics.density).roundToInt()
+                        (baseH / 2 - rowHalfPx).coerceAtLeast(0)
+                    } else {
+                        40
+                    }
+                    lm?.scrollToPositionWithOffset(targetPos, initialOffset)
                     channelRecyclerView.post {
                         if (uiState != UiState.CHANNEL_LIST) return@post
-                        val vh = channelRecyclerView.findViewHolderForAdapterPosition(idx)
-                            ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 }
-                                ?.let { channelRecyclerView.findViewHolderForAdapterPosition(it) }
-                        vh?.itemView?.requestFocus()
+                        if (isNearbyList && h == 0 && channelRecyclerView.height > 0) {
+                            lm?.scrollToPositionWithOffset(
+                                targetPos,
+                                (channelRecyclerView.height / 2 - rowHalfPx).coerceAtLeast(0)
+                            )
+                            channelRecyclerView.post {
+                                if (uiState != UiState.CHANNEL_LIST) return@post
+                                val vh = channelRecyclerView.findViewHolderForAdapterPosition(targetPos)
+                                    ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 }
+                                        ?.let { channelRecyclerView.findViewHolderForAdapterPosition(it) }
+                                vh?.itemView?.requestFocus()
+                            }
+                        } else {
+                            val vh = channelRecyclerView.findViewHolderForAdapterPosition(targetPos)
+                                ?: lm?.findFirstVisibleItemPosition()?.takeIf { it >= 0 }
+                                    ?.let { channelRecyclerView.findViewHolderForAdapterPosition(it) }
+                            vh?.itemView?.requestFocus()
+                        }
                     }
                 }
             }
@@ -2106,17 +2302,20 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     trackPickerRecyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
                 }
             }
-            UiState.FULLSCREEN, UiState.LIVE_EVENTS, UiState.SETTINGS, UiState.DONATE, UiState.NUM_PAD, UiState.SETUP -> Unit
+            UiState.FULLSCREEN, UiState.LIVE_EVENTS, UiState.SETTINGS, UiState.THEME_SWITCHER, UiState.DONATE, UiState.NUM_PAD, UiState.SETUP -> Unit
         }
         updateVideoSurfaceAndBlur()
     }
 
     private fun refreshPortraitOrOverlayVisibility() {
         val portrait = isPhonePortrait()
-        val isModal = uiState == UiState.LIVE_EVENTS || uiState == UiState.SETTINGS || uiState == UiState.DONATE ||
-            uiState == UiState.SETUP || uiState == UiState.NUM_PAD
+        val isModal = uiState == UiState.LIVE_EVENTS || uiState == UiState.SETTINGS || uiState == UiState.THEME_SWITCHER ||
+            uiState == UiState.DONATE || uiState == UiState.SETUP || uiState == UiState.NUM_PAD
         if (uiState == UiState.LIVE_EVENTS) {
             liveEventsOverlay.syncOrientationLayout()
+        }
+        if (uiState == UiState.THEME_SWITCHER) {
+            themeSwitcherOverlay.syncOrientationLayout()
         }
 
         if (portrait) {
@@ -2146,9 +2345,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun updateVideoSurfaceAndBlur() {
-        val canBlur = SettingsOverlay.isBlurSupported(this) && settings.liquidGlassEnabled
-        val blurRadius = if (canBlur) settings.overlayBlurRadius else 0
-        val useBlur = blurRadius > 0 && !isPhonePortrait() && !isInPipMode
+        val canBlur = SettingsOverlay.isBlurSupported(this) && settings.effectiveLiquidGlass()
+        val blurRadius = if (canBlur) settings.effectiveBlurRadius() else 0
+        val useBlur = blurRadius > 0 && !isInPipMode
         val targetSurfaceVis = if (useBlur) View.GONE else View.VISIBLE
         val targetTextureVis = if (useBlur) View.VISIBLE else View.GONE
         if (playerSurface.visibility != targetSurfaceVis) {
@@ -2308,6 +2507,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         when (uiState) {
             UiState.SETUP -> setupOverlay.handleBack()
             UiState.LIVE_EVENTS -> liveEventsOverlay.handleBack()
+            UiState.THEME_SWITCHER -> themeSwitcherOverlay.handleBack()
             UiState.DONATE -> donateOverlay.handleBack()
             UiState.NUM_PAD -> numberPadOverlay.handleBack()
             UiState.SETTINGS -> {
@@ -2316,7 +2516,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             UiState.TRACK_PICKER -> setUiState(UiState.BANNER)
             UiState.BANNER -> setUiState(UiState.FULLSCREEN)
             UiState.CHANNEL_LIST -> {
-                if (cameFromLanguagePicker && selectedCategory != null) {
+                if (isNearbyList) {
+                    isNearbyList = false
+                    displayedNearbyList = emptyList()
+                    setUiState(UiState.BANNER)
+                } else if (cameFromLanguagePicker && selectedCategory != null) {
                     setUiState(UiState.LANGUAGE_PICKER)
                 } else {
                     setUiState(UiState.TV_GUIDE)

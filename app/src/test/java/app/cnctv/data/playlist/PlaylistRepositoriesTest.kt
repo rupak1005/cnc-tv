@@ -131,6 +131,58 @@ class PlaylistRepositoriesTest {
     }
 
     @Test
+    fun customPlaylists_still_loads_working_playlists_when_one_url_fails() {
+        val fakeFetcher = object : HttpStreamFetcher {
+            override fun openStream(url: String): InputStream {
+                if (url.contains("broken.example")) {
+                    throw java.io.IOException("Simulated 404")
+                }
+                val body = "#EXTM3U\n#EXTINF:-1,Ch from $url\nhttps://stream.example/live.m3u8\n"
+                return ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
+            }
+        }
+        val urls = listOf(
+            "https://ok1.example/a.m3u",
+            "https://broken.example/fail.m3u",
+            "https://ok2.example/b.m3u"
+        )
+        val loaded = CustomPlaylistRepository(fakeFetcher).fetchAll(urls)
+        assertEquals(2, loaded.size)
+    }
+
+    @Test
+    fun parseM3u_streaming_stops_early_at_maxChannels_without_consuming_entire_heavy_playlist() {
+        var linesConsumed = 0
+        val lazyHeavyStream = sequence {
+            yield("#EXTM3U")
+            for (i in 1..50_000) {
+                linesConsumed++
+                yield("#EXTINF:-1,Heavy Ch $i")
+                yield("https://stream.example/ch$i.m3u8")
+            }
+        }
+        val parsed = ZeeRepository.parseM3u(lazyHeavyStream, provider = "HeavyTest", raw = true, maxChannels = 5)
+        assertEquals(5, parsed.size)
+        assertTrue("Expected early stop, consumed $linesConsumed lines", linesConsumed <= 6)
+    }
+
+    @Test
+    fun parseM3u_loads_20000_channels_fast_via_streaming() {
+        val heavy20k = sequence {
+            yield("#EXTM3U")
+            for (i in 1..20_000) {
+                yield("#EXTINF:-1 group-title=\"General\",Ch $i")
+                yield("https://stream.example/live/$i.m3u8")
+            }
+        }
+        val start = System.currentTimeMillis()
+        val parsed = ZeeRepository.parseM3u(heavy20k, provider = "Heavy20k", raw = true, maxChannels = 20_000)
+        val elapsedMs = System.currentTimeMillis() - start
+        assertEquals(20_000, parsed.size)
+        assertTrue("20k streaming parse took too long: ${elapsedMs}ms", elapsedMs < 10_000L)
+    }
+
+    @Test
     fun zeeParser_supports_exthttp_failedResults_and_skips_bridge_for_m3u_sources() {
         val m3u = """
             #EXTM3U

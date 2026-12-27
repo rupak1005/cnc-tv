@@ -16,7 +16,9 @@ data class SimplePillItem(
     val title: String,
     val value: String = "",
     val detailHint: String = "",
-    val checked: Boolean? = null
+    val checked: Boolean? = null,
+    val subtitle: String = "",
+    val enabled: Boolean = true
 )
 
 class SimplePillAdapter(
@@ -101,6 +103,7 @@ class SimplePillAdapter(
         val r = 24f * holder.itemView.resources.displayMetrics.density
         holder.itemView.background = AccentStyler.pillBackground(accentColor, r, liquidGlass = liquidGlass)
         holder.title.setTextColor(AccentStyler.pillTextColor(accentColor))
+        holder.subtitle.setTextColor(AccentStyler.pillTextColor(accentColor, Color.parseColor("#99FFFFFF")))
         holder.value.setTextColor(AccentStyler.pillTextColor(accentColor, Color.parseColor("#CCFFFFFF")))
         if (item.checked != null) {
             holder.checkIcon.imageTintList = AccentStyler.pillTextColor(accentColor)
@@ -109,6 +112,13 @@ class SimplePillAdapter(
 
     private fun bindContent(holder: Holder, item: SimplePillItem) {
         holder.title.text = item.title
+        holder.subtitle.text = item.subtitle
+        holder.subtitle.visibility = if (item.subtitle.isEmpty()) View.GONE else View.VISIBLE
+        val d = holder.itemView.resources.displayMetrics.density
+        val padH = (14f * d).toInt()
+        val padV = if (item.subtitle.isEmpty()) 0 else (8f * d).toInt()
+        holder.itemView.setPadding(padH, padV, padH, padV)
+        holder.itemView.alpha = if (item.enabled) 1f else 0.55f
         holder.value.text = item.value
         holder.value.visibility = if (item.value.isEmpty()) View.GONE else View.VISIBLE
 
@@ -127,6 +137,7 @@ class SimplePillAdapter(
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
         val title: TextView = view.findViewById(R.id.simpleTitle)
+        val subtitle: TextView = view.findViewById(R.id.simpleSubtitle)
         val value: TextView = view.findViewById(R.id.simpleValue)
         val checkIcon: ImageView = view.findViewById(R.id.simpleCheckIcon)
         var boundItem: SimplePillItem? = null

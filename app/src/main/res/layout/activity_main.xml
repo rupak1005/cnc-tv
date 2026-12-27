@@ -566,8 +566,11 @@
                 android:id="@+id/channelListClock"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:ellipsize="none"
                 android:fontFamily="@font/google_sans"
-                android:text="16:00"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:text="27 Dec, 20:55"
                 android:textColor="#E6FFFFFF"
                 android:textSize="15sp" />
         </LinearLayout>
@@ -678,119 +681,145 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
-                <ImageView
-                    android:id="@+id/btnBannerPrevChannel"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="10dp"
-                    android:clickable="true"
-                    android:contentDescription="Previous Channel"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_chevron_left" />
-
-                <ImageView
-                    android:id="@+id/btnBannerNextChannel"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="10dp"
-                    android:clickable="true"
-                    android:contentDescription="Next Channel"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_chevron_right" />
-
-                <ImageView
-                    android:id="@+id/btnBannerGuide"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="10dp"
-                    android:clickable="true"
-                    android:contentDescription="TV Guide"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_menu_lines" />
-
-                <ImageView
-                    android:id="@+id/btnBannerInfo"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="8dp"
-                    android:clickable="true"
-                    android:contentDescription="Stream Sources"
-                    android:focusable="true"
-                    android:padding="9dp"
-                    android:src="@drawable/ic_sources" />
-
-                <ImageView
-                    android:id="@+id/btnBannerQuality"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="8dp"
-                    android:clickable="true"
-                    android:contentDescription="Video Quality"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_quality" />
-
-                <ImageView
-                    android:id="@+id/btnBannerAudio"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="8dp"
-                    android:clickable="true"
-                    android:contentDescription="Audio &amp; Subtitles"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_language" />
-
-                <ImageView
-                    android:id="@+id/btnBannerResize"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="8dp"
-                    android:clickable="true"
-                    android:contentDescription="Resize Player"
-                    android:focusable="true"
-                    android:padding="9dp"
-                    android:src="@drawable/ic_resize" />
-
-                <ImageView
-                    android:id="@+id/btnBannerNumPad"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="8dp"
-                    android:clickable="true"
-                    android:contentDescription="Channel Number Pad"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_numpad" />
-
-                <ImageView
-                    android:id="@+id/btnBannerPip"
-                    android:layout_width="40dp"
-                    android:layout_height="40dp"
-                    android:clickable="true"
-                    android:contentDescription="Picture-in-Picture"
-                    android:focusable="true"
-                    android:padding="10dp"
-                    android:src="@drawable/ic_pip"
-                    android:visibility="gone" />
-
-                <View
+                <HorizontalScrollView
                     android:layout_width="0dp"
-                    android:layout_height="1dp"
-                    android:layout_weight="1" />
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:clipChildren="false"
+                    android:fadingEdgeLength="16dp"
+                    android:fillViewport="false"
+                    android:focusable="false"
+                    android:requiresFadingEdge="horizontal"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <ImageView
+                            android:id="@+id/btnBannerPrevChannel"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="10dp"
+                            android:clickable="true"
+                            android:contentDescription="Previous Channel"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_chevron_left" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerNextChannel"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="10dp"
+                            android:clickable="true"
+                            android:contentDescription="Next Channel"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_chevron_right" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerNearby"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="10dp"
+                            android:clickable="true"
+                            android:contentDescription="Nearby Channels"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_nearby" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerGuide"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="10dp"
+                            android:clickable="true"
+                            android:contentDescription="TV Guide"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_menu_lines" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerInfo"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="8dp"
+                            android:clickable="true"
+                            android:contentDescription="Stream Sources"
+                            android:focusable="true"
+                            android:padding="9dp"
+                            android:src="@drawable/ic_sources" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerQuality"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="8dp"
+                            android:clickable="true"
+                            android:contentDescription="Video Quality"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_quality" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerAudio"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="8dp"
+                            android:clickable="true"
+                            android:contentDescription="Audio &amp; Subtitles"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_language" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerResize"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="8dp"
+                            android:clickable="true"
+                            android:contentDescription="Resize Player"
+                            android:focusable="true"
+                            android:padding="9dp"
+                            android:src="@drawable/ic_resize" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerNumPad"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:layout_marginEnd="8dp"
+                            android:clickable="true"
+                            android:contentDescription="Channel Number Pad"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_numpad" />
+
+                        <ImageView
+                            android:id="@+id/btnBannerPip"
+                            android:layout_width="40dp"
+                            android:layout_height="40dp"
+                            android:clickable="true"
+                            android:contentDescription="Picture-in-Picture"
+                            android:focusable="true"
+                            android:padding="10dp"
+                            android:src="@drawable/ic_pip"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </HorizontalScrollView>
 
                 <TextView
                     android:id="@+id/bannerClock"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="10dp"
+                    android:layout_marginStart="12dp"
+                    android:ellipsize="none"
                     android:fontFamily="@font/google_sans"
                     android:maxLines="1"
                     android:singleLine="true"
-                    android:text="16:00"
+                    android:text="27 Dec, 20:55"
                     android:textColor="#E6FFFFFF"
                     android:textSize="13sp" />
             </LinearLayout>
@@ -860,6 +889,12 @@
     <include
         android:id="@+id/donateInclude"
         layout="@layout/overlay_donate"
+        android:visibility="gone" />
+
+    <!-- Custom Theme Switcher Studio Overlay -->
+    <include
+        android:id="@+id/themeSwitcherInclude"
+        layout="@layout/overlay_theme_switcher"
         android:visibility="gone" />
 
     <!-- First-Time Setup Wizard Overlay -->

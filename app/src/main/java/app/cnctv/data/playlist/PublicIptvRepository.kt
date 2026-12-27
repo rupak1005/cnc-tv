@@ -12,24 +12,27 @@ class PublicIptvRepository(
 ) {
     fun fetchChannels(countryCode: String = DEFAULT_COUNTRY): List<ParsedM3uChannel> {
         val url = resolveUrl(countryCode)
-        val text = try {
-            fetcher.openStream(url).use { it.bufferedReader(Charsets.UTF_8).readText() }
+        return try {
+            fetcher.openStream(url).use { stream ->
+                java.io.BufferedReader(java.io.InputStreamReader(stream, Charsets.UTF_8), 64 * 1024).useLines { lines ->
+                    ZeeRepository.parseM3u(
+                        lines = lines,
+                        provider = PROVIDER_NAME,
+                        raw = true,
+                        maxChannels = MAX_GLOBAL_CHANNELS
+                    )
+                }
+            }
         } catch (_: Throwable) {
-            return emptyList()
+            emptyList()
         }
-        return ZeeRepository.parseM3u(
-            text = text,
-            provider = PROVIDER_NAME,
-            raw = true,
-            maxChannels = MAX_GLOBAL_CHANNELS
-        )
     }
 
     companion object {
         const val GLOBAL_INDEX_URL = "https://iptv-org.github.io/iptv/index.m3u"
         const val DEFAULT_COUNTRY = "in"
         const val PROVIDER_NAME = "IPTV-Org"
-        const val MAX_GLOBAL_CHANNELS = 3_000
+        const val MAX_GLOBAL_CHANNELS = 20_000
 
         fun resolveUrl(countryCode: String): String {
             val code = countryCode.trim().lowercase()

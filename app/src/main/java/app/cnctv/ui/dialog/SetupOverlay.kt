@@ -2,15 +2,27 @@ package app.cnctv.ui.dialog
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.GridLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import kotlin.math.roundToInt
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import app.cnctv.R
 import app.cnctv.data.prefs.SettingsStore
 import app.cnctv.ui.AccentStyler
+import app.cnctv.ui.ThemePreset
+import app.cnctv.ui.ThemePresets
 import app.cnctv.ui.adapter.SimplePillAdapter
 import app.cnctv.ui.adapter.SimplePillItem
 
@@ -27,7 +39,7 @@ class SetupOverlay(
         MANIFEST,
         LANGUAGES,
         SKIP_LANGUAGE,
-        ACCENT
+        THEMES
     }
 
     private val stepLabel: TextView = rootView.findViewById(R.id.setupStepLabel)
@@ -35,11 +47,19 @@ class SetupOverlay(
     private val subtitleView: TextView = rootView.findViewById(R.id.setupSubtitle)
     private val manifestInput: EditText = rootView.findViewById(R.id.setupManifestInput)
     private val recycler: RecyclerView = rootView.findViewById(R.id.setupRecyclerView)
+    private val themesScroll: ScrollView = rootView.findViewById(R.id.setupThemesScroll)
+    private val themesGrid: GridLayout = rootView.findViewById(R.id.setupThemesGrid)
+    private val btnSkip: TextView = rootView.findViewById(R.id.btnSetupSkip)
     private val btnBack: TextView = rootView.findViewById(R.id.btnSetupBack)
     private val btnNext: TextView = rootView.findViewById(R.id.btnSetupNext)
+    private val themeInterp = DecelerateInterpolator()
+    private var themeCardViews: Map<String, View> = emptyMap()
+    private var themeCheckViews: Map<String, TextView> = emptyMap()
+    private var themesBuilt = false
 
     private var currentStep = Step.MANIFEST
     private val selectedLanguages = linkedSetOf("Hindi", "English")
+    private var selectedTheme: ThemePreset = ThemePresets.PRESETS.first()
     private var selectedAccentHex = settings.accentColorHex
     private var accentColor = AccentStyler.parseColor(selectedAccentHex)
     private var liquidGlass: Boolean = settings.liquidGlassEnabled
@@ -47,12 +67,14 @@ class SetupOverlay(
     private val adapter = SimplePillAdapter(
         onItemClick = { item -> handleItemClick(item) },
         onItemFocused = { item ->
-            if (currentStep == Step.ACCENT && item.id.startsWith("accent:")) {
-                val hex = item.id.removePrefix("accent:")
-                selectedAccentHex = hex
-                val color = AccentStyler.parseColor(hex)
+            if (currentStep == Step.THEMES && item.id.startsWith("theme:")) {
+                val id = item.id.removePrefix("theme:")
+                val preset = ThemePresets.PRESETS.firstOrNull { it.id == id } ?: return@SimplePillAdapter
+                selectedTheme = preset
+                selectedAccentHex = preset.accentHex
+                val color = AccentStyler.parseColor(preset.accentHex)
                 recycler.post {
-                    if (!isVisible() || currentStep != Step.ACCENT) return@post
+                    if (!isVisible() || currentStep != Step.THEMES) return@post
                     applyAccent(color)
                     onAccentPreview(color)
                 }
@@ -64,6 +86,10 @@ class SetupOverlay(
         recycler.layoutManager = LinearLayoutManager(context)
         recycler.itemAnimator = null
         recycler.adapter = adapter
+        btnSkip.setOnClickListener {
+            hideKeyboard()
+            renderStep(Step.LANGUAGES, resetFocus = true)
+        }
         btnBack.setOnClickListener { handleBack() }
         btnNext.setOnClickListener { advanceFromStep() }
         applyAccent(accentColor)
@@ -76,7 +102,7 @@ class SetupOverlay(
         val d = context.resources.displayMetrics.density
         val r = 12f * d
         val normalBg = Color.parseColor("#24FFFFFF")
-        listOf(btnBack, btnNext).forEach { btn ->
+        listOf(btnSkip, btnBack, btnNext).forEach { btn ->
             btn.background = AccentStyler.squareButtonBackground(
                 color,
                 r,
@@ -88,26 +114,53 @@ class SetupOverlay(
         }
     }
 
-    fun applyTheme(liquidGlassEnabled: Boolean, opacityPercent: Int) {
+    fun applyTheme(liquidGlassEnabled: Boolean, opacityPercent: Int, accentColor: Int? = null) {
         liquidGlass = liquidGlassEnabled
         val d = context.resources.displayMetrics.density
+        val resolvedAccent = accentColor ?: this.accentColor
         adapter.setLiquidGlass(liquidGlassEnabled)
-        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlassEnabled)
+        // Keep setup overlay backdrop rich & opaque so background loading text never bleeds through
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent.coerceAtLeast(94), liquidGlassEnabled, resolvedAccent)
         rootView.findViewById<View>(R.id.setupCardContainer)?.background =
-            AccentStyler.glassCardDrawable(24f * d, (1f * d).toInt().coerceAtLeast(1), liquidGlassEnabled)
-        applyAccent(accentColor)
+            AccentStyler.glassPanelDrawable(
+                opacityPercent = opacityPercent.coerceAtLeast(86),
+                cornerRadiiPx = AccentStyler.uniformRadii(24f * d),
+                strokePx = (1f * d).toInt().coerceAtLeast(1),
+                liquidGlass = liquidGlassEnabled,
+                accentColor = resolvedAccent
+            )
+        applyAccent(resolvedAccent)
     }
 
     fun isVisible(): Boolean = rootView.visibility == View.VISIBLE
 
     fun show() {
         rootView.visibility = View.VISIBLE
-        manifestInput.setText(settings.manifestUrls.joinToString("\n"))
+        manifestInput.setText("")
         if (settings.excludedLanguages.isNotEmpty()) {
             selectedLanguages.clear()
             selectedLanguages.addAll(ALL_LANGUAGES.filter { it !in settings.excludedLanguages })
         }
         renderStep(Step.MANIFEST, resetFocus = true)
+    }
+
+    fun showAtSkipLanguageStep() {
+        rootView.visibility = View.VISIBLE
+        if (settings.excludedLanguages.isNotEmpty()) {
+            selectedLanguages.clear()
+            selectedLanguages.addAll(ALL_LANGUAGES.filter { it !in settings.excludedLanguages })
+        }
+        renderStep(Step.SKIP_LANGUAGE, resetFocus = true)
+    }
+
+    fun completeFromThemeStep() {
+        selectedAccentHex = settings.accentColorHex
+        if (selectedLanguages.isNotEmpty()) {
+            settings.excludedLanguages = (ALL_LANGUAGES.toSet() - selectedLanguages)
+        }
+        settings.hasCompletedSetup = true
+        hide()
+        onComplete()
     }
 
     fun hide() {
@@ -126,7 +179,7 @@ class SetupOverlay(
             Step.MANIFEST -> return true
             Step.LANGUAGES -> renderStep(Step.MANIFEST, resetFocus = true)
             Step.SKIP_LANGUAGE -> renderStep(Step.LANGUAGES, resetFocus = true)
-            Step.ACCENT -> renderStep(Step.SKIP_LANGUAGE, resetFocus = true)
+            Step.THEMES -> renderStep(Step.SKIP_LANGUAGE, resetFocus = true)
         }
         return true
     }
@@ -137,9 +190,11 @@ class SetupOverlay(
             Step.MANIFEST -> {
                 stepLabel.text = "STEP 1 OF 4"
                 titleView.text = "Addon Manifest URL"
-                subtitleView.text = "Paste your addon manifest.json URL to load channels. You can change this anytime in Settings."
+                subtitleView.text = "Paste your addon manifest.json URL to load channels, or tap Skip to configure later in Settings."
                 manifestInput.visibility = View.VISIBLE
                 recycler.visibility = View.GONE
+                themesScroll.visibility = View.GONE
+                btnSkip.visibility = View.VISIBLE
                 btnBack.visibility = View.GONE
                 btnNext.visibility = View.VISIBLE
                 btnNext.text = "Continue"
@@ -152,9 +207,11 @@ class SetupOverlay(
                 hideKeyboard()
                 manifestInput.visibility = View.GONE
                 recycler.visibility = View.VISIBLE
+                themesScroll.visibility = View.GONE
                 stepLabel.text = "STEP 2 OF 4"
                 titleView.text = "Select Your Languages"
                 subtitleView.text = "Only channels in your selected languages will be enabled. You can change this anytime in Settings."
+                btnSkip.visibility = View.GONE
                 btnBack.visibility = View.VISIBLE
                 btnNext.visibility = View.VISIBLE
                 btnNext.text = "Continue"
@@ -172,9 +229,11 @@ class SetupOverlay(
             Step.SKIP_LANGUAGE -> {
                 manifestInput.visibility = View.GONE
                 recycler.visibility = View.VISIBLE
+                themesScroll.visibility = View.GONE
                 stepLabel.text = "STEP 3 OF 4"
                 titleView.text = "Skip Language Selection?"
                 subtitleView.text = "When enabled, selecting a category in TV Guide opens all your enabled channels directly without asking for a language first."
+                btnSkip.visibility = View.GONE
                 btnBack.visibility = View.VISIBLE
                 btnNext.visibility = View.GONE
 
@@ -185,21 +244,39 @@ class SetupOverlay(
                     )
                 )
             }
-            Step.ACCENT -> {
+            Step.THEMES -> {
                 manifestInput.visibility = View.GONE
-                recycler.visibility = View.VISIBLE
+                recycler.visibility = View.GONE
+                themesScroll.visibility = View.VISIBLE
                 stepLabel.text = "STEP 4 OF 4"
-                titleView.text = "Choose Accent Color"
-                subtitleView.text = "Pick your highlight color for menus and buttons. You can change this anytime in Settings."
+                titleView.text = "Choose Theme"
+                subtitleView.text = "Select a Liquid Glass or Matte theme. You can customize opacity, blur, and hex colors anytime in Settings."
+                btnSkip.visibility = View.GONE
                 btnBack.visibility = View.VISIBLE
                 btnNext.visibility = View.VISIBLE
                 btnNext.text = "Finish"
 
-                val items = AccentStyler.PRESETS.map { preset ->
-                    val selected = settings.accentColorHex.equals(preset.hex, ignoreCase = true)
-                    SimplePillItem("accent:${preset.hex}", preset.name, if (selected) "Selected" else "")
+                if (!themesBuilt) {
+                    buildGlassThemeGrid()
+                    themesBuilt = true
                 }
-                adapter.submitList(items)
+                val currentId = ThemePresets.matchingPresetId(
+                    app.cnctv.ui.ThemeDraft(
+                        settings.accentColorHex,
+                        settings.liquidGlassEnabled,
+                        settings.bgOpacityPercent,
+                        settings.overlayBlurRadius
+                    )
+                ) ?: ThemePresets.PRESETS.first().id
+                selectedTheme = ThemePresets.PRESETS.firstOrNull { it.id == currentId } ?: ThemePresets.PRESETS.first()
+                updateGlassThemeCardStyles()
+                if (resetFocus) {
+                    themesScroll.scrollTo(0, 0)
+                    themesScroll.post {
+                        themeCardViews[selectedTheme.id]?.requestFocus() ?: btnNext.requestFocus()
+                    }
+                }
+                return
             }
         }
 
@@ -230,18 +307,30 @@ class SetupOverlay(
             }
             item.id.startsWith("skip:") -> {
                 settings.noLanguageFilterMode = item.id.removePrefix("skip:") == "true"
-                renderStep(Step.ACCENT, resetFocus = true)
+                renderStep(Step.THEMES, resetFocus = true)
             }
-            item.id.startsWith("accent:") -> {
-                val hex = item.id.removePrefix("accent:")
-                selectedAccentHex = hex
-                settings.accentColorHex = hex
-                val color = AccentStyler.parseColor(hex)
-                applyAccent(color)
-                onAccentPreview(color)
+            item.id.startsWith("theme:") -> {
+                val id = item.id.removePrefix("theme:")
+                val preset = ThemePresets.PRESETS.firstOrNull { it.id == id } ?: return
+                selectedTheme = preset
+                applySelectedThemePreset(preset)
                 finishSetup()
             }
         }
+    }
+
+    private fun applySelectedThemePreset(preset: ThemePreset) {
+        selectedAccentHex = preset.accentHex
+        settings.customThemeEnabled = true
+        settings.accentColorHex = preset.accentHex
+        settings.liquidGlassEnabled = preset.liquidGlass
+        settings.bgOpacityPercent = preset.opacityPercent
+        if (SettingsOverlay.isBlurSupported(context)) {
+            settings.overlayBlurRadius = if (preset.liquidGlass) preset.blurRadius else 0
+        }
+        val color = AccentStyler.parseColor(preset.accentHex)
+        applyAccent(color)
+        onAccentPreview(color)
     }
 
     private fun advanceFromStep() {
@@ -251,7 +340,7 @@ class SetupOverlay(
                     .map { SettingsStore.resolveManifestInput(it) }
                     .filter { it.isNotEmpty() }
                 if (urls.isEmpty()) {
-                    onToast("Please enter a manifest URL")
+                    onToast("Enter a manifest URL or tap Skip")
                     return
                 }
                 settings.manifestUrls = urls
@@ -265,8 +354,160 @@ class SetupOverlay(
                 settings.excludedLanguages = (ALL_LANGUAGES.toSet() - selectedLanguages)
                 renderStep(Step.SKIP_LANGUAGE, resetFocus = true)
             }
-            Step.SKIP_LANGUAGE -> renderStep(Step.ACCENT, resetFocus = true)
-            Step.ACCENT -> finishSetup()
+            Step.SKIP_LANGUAGE -> renderStep(Step.THEMES, resetFocus = true)
+            Step.THEMES -> {
+                applySelectedThemePreset(selectedTheme)
+                finishSetup()
+            }
+        }
+    }
+
+    private fun buildGlassThemeGrid() {
+        themesGrid.removeAllViews()
+        val d = context.resources.displayMetrics.density
+        val gap = (10f * d).roundToInt()
+        val padH = (12f * d).roundToInt()
+        val padV = (12f * d).roundToInt()
+        val cards = LinkedHashMap<String, View>()
+        val checks = LinkedHashMap<String, TextView>()
+
+        ThemePresets.PRESETS.forEachIndexed { idx, preset ->
+            val pAccent = AccentStyler.parseColor(preset.accentHex)
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                isClickable = true
+                isFocusable = true
+                setPadding(padH, padV, padH, padV)
+                setOnClickListener {
+                    selectedTheme = preset
+                    selectedAccentHex = preset.accentHex
+                    updateGlassThemeCardStyles()
+                    applyTheme(preset.liquidGlass, preset.opacityPercent, pAccent)
+                    onAccentPreview(pAccent)
+                }
+                setOnFocusChangeListener { v, hasFocus ->
+                    v.animate()
+                        .scaleX(if (hasFocus) 1.03f else 1f)
+                        .scaleY(if (hasFocus) 1.03f else 1f)
+                        .setDuration(140L)
+                        .setInterpolator(themeInterp)
+                        .start()
+                    if (hasFocus && isVisible() && currentStep == Step.THEMES) {
+                        selectedTheme = preset
+                        selectedAccentHex = preset.accentHex
+                        updateGlassThemeCardStyles()
+                        applyTheme(preset.liquidGlass, preset.opacityPercent, pAccent)
+                        onAccentPreview(pAccent)
+                    }
+                }
+            }
+
+            val topRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val bar = View(context).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 4f * d
+                    setColor(pAccent)
+                }
+                layoutParams = LinearLayout.LayoutParams((22f * d).roundToInt(), (7f * d).roundToInt()).apply {
+                    marginEnd = (8f * d).roundToInt()
+                }
+            }
+            val finishTag = TextView(context).apply {
+                text = if (preset.liquidGlass) "GLASS" else "MATTE"
+                textSize = 9.5f
+                letterSpacing = 0.08f
+                setTextColor(Color.parseColor("#B3FFFFFF"))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val check = TextView(context).apply {
+                text = "ACTIVE"
+                textSize = 9f
+                letterSpacing = 0.08f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(pAccent)
+                visibility = View.INVISIBLE
+            }
+            topRow.addView(bar)
+            topRow.addView(finishTag)
+            topRow.addView(check)
+
+            val title = TextView(context).apply {
+                text = preset.name
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = (8f * d).roundToInt() }
+            }
+            val tag = TextView(context).apply {
+                text = preset.tagline.substringAfter("· ").ifBlank { preset.tagline }
+                textSize = 11f
+                setTextColor(Color.parseColor("#B8FFFFFF"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = (2f * d).roundToInt() }
+            }
+
+            card.addView(topRow)
+            card.addView(title)
+            card.addView(tag)
+
+            val params = GridLayout.LayoutParams(
+                GridLayout.spec(idx / 2),
+                GridLayout.spec(idx % 2, 1f)
+            ).apply {
+                width = 0
+                height = LinearLayout.LayoutParams.WRAP_CONTENT
+                marginEnd = if (idx % 2 == 0) gap else 0
+                bottomMargin = gap
+            }
+            themesGrid.addView(card, params)
+            cards[preset.id] = card
+            checks[preset.id] = check
+        }
+        themeCardViews = cards
+        themeCheckViews = checks
+    }
+
+    private fun updateGlassThemeCardStyles() {
+        val d = context.resources.displayMetrics.density
+        val strokePx = (1f * d).roundToInt().coerceAtLeast(1)
+        val radiusPx = AccentStyler.uniformRadii(16f * d)
+        ThemePresets.PRESETS.forEach { preset ->
+            val card = themeCardViews[preset.id] ?: return@forEach
+            val check = themeCheckViews[preset.id]
+            val selected = preset.id == selectedTheme.id
+            val pAccent = AccentStyler.parseColor(preset.accentHex)
+
+            val normal = AccentStyler.glassPanelDrawable(
+                opacityPercent = if (selected) 78 else 56,
+                cornerRadiiPx = radiusPx,
+                strokePx = if (selected) (2f * d).roundToInt() else strokePx,
+                liquidGlass = preset.liquidGlass,
+                accentColor = pAccent
+            )
+            val focused = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 16f * d
+                setColor(Color.argb(if (preset.liquidGlass) 150 else 210, Color.red(pAccent) / 4, Color.green(pAccent) / 4, Color.blue(pAccent) / 4))
+                setStroke((2f * d).roundToInt(), pAccent)
+            }
+            card.background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), focused)
+                addState(intArrayOf(), normal)
+            }
+            check?.visibility = if (selected) View.VISIBLE else View.INVISIBLE
         }
     }
 

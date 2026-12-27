@@ -43,7 +43,7 @@ class LiveEventsOverlay(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private val updatedFmt = SimpleDateFormat("hh:mm a", Locale.getDefault())
+    private val updatedFmt = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
 
     private val leftRail: View = rootView.findViewById(R.id.eventsLeftRail)
     private val railBtnEvents: TextView = rootView.findViewById(R.id.railBtnEvents)
@@ -148,14 +148,10 @@ class LiveEventsOverlay(
         }
     }
 
-    fun applyTheme(liquidGlassEnabled: Boolean, accent: Int) {
+    fun applyTheme(liquidGlassEnabled: Boolean, accent: Int, opacityPercent: Int = 85) {
         liquidGlass = liquidGlassEnabled
         accentColor = accent
-        if (liquidGlass) {
-            rootView.setBackgroundResource(R.drawable.bg_events_backdrop)
-        } else {
-            rootView.setBackgroundColor(Color.parseColor("#F0070A0E"))
-        }
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlassEnabled, accent)
         styleNavButtons()
         styleFilterChips()
     }

@@ -317,12 +317,26 @@ class ZeeRepository(
             text: String,
             provider: String = "M3U",
             raw: Boolean = true,
-            maxChannels: Int = 3_000,
+            maxChannels: Int = 20_000,
             applyMacros: Boolean = false
         ): List<ParsedM3uChannel> {
             if (text.isBlank() || maxChannels <= 0) return emptyList()
-            val cleaned = text.removePrefix("\uFEFF")
-            val result = ArrayList<ParsedM3uChannel>()
+            return parseM3u(text.lineSequence(), provider, raw, maxChannels, applyMacros)
+        }
+
+        /**
+         * Streaming line-by-line M3U / M3U8 parser so heavy playlists (10MB+ / 50k+ lines)
+         * stop reading the instant [maxChannels] is reached without buffering the full file in RAM.
+         */
+        fun parseM3u(
+            lines: Sequence<String>,
+            provider: String = "M3U",
+            raw: Boolean = true,
+            maxChannels: Int = 20_000,
+            applyMacros: Boolean = false
+        ): List<ParsedM3uChannel> {
+            if (maxChannels <= 0) return emptyList()
+            val result = ArrayList<ParsedM3uChannel>(maxChannels.coerceAtMost(1024))
 
             var curName = ""
             var curLogo = ""
@@ -346,9 +360,11 @@ class ZeeRepository(
                 curHeaders = LinkedHashMap()
             }
 
-            for (rawLine in cleaned.lineSequence()) {
+            var isFirstLine = true
+            for (rawLine in lines) {
                 if (result.size >= maxChannels) break
-                val line = rawLine.trim()
+                val line = (if (isFirstLine) rawLine.removePrefix("\uFEFF") else rawLine).trim()
+                isFirstLine = false
                 if (line.isEmpty()) continue
 
                 when {

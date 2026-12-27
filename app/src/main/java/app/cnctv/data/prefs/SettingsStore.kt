@@ -54,7 +54,7 @@ class SettingsStore(context: Context) {
         if (mainManifestEnabled) manifestUrls else emptyList()
 
     var zeePlaylistEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ZEE_ENABLED, true)
+        get() = prefs.getBoolean(KEY_ZEE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_ZEE_ENABLED, value).apply()
 
     var samsungTvPlusEnabled: Boolean
@@ -82,30 +82,65 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_TCL_REGION, value.trim().lowercase().ifBlank { "all" }).apply()
 
     var publicIptvEnabled: Boolean
-        get() = prefs.getBoolean(KEY_PUBLIC_IPTV_ENABLED, false)
+        get() = prefs.getBoolean(KEY_PUBLIC_IPTV_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_PUBLIC_IPTV_ENABLED, value).apply()
 
     var publicIptvCountry: String
         get() = prefs.getString(KEY_PUBLIC_IPTV_COUNTRY, "in") ?: "in"
         set(value) = prefs.edit().putString(KEY_PUBLIC_IPTV_COUNTRY, value.trim().lowercase().ifBlank { "in" }).apply()
 
-    var customPlaylistUrls: List<String>
+    var customPlaylists: List<app.cnctv.data.playlist.CustomPlaylistEntry>
         get() {
-            val raw = prefs.getString(KEY_CUSTOM_PLAYLIST_URLS, null) ?: return emptyList()
-            return raw.lines()
-                .map { it.trim() }
-                .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
-                .distinct()
-                .take(10)
+            val rawJson = prefs.getString(KEY_CUSTOM_PLAYLISTS_JSON, null)
+            if (!rawJson.isNullOrBlank()) {
+                try {
+                    val arr = JSONArray(rawJson)
+                    val parsed = buildList(arr.length()) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val url = obj.optString("url", "").trim()
+                            val name = obj.optString("name", "").trim()
+                            if (url.isNotEmpty()) {
+                                add(app.cnctv.data.playlist.CustomPlaylistEntry(name = name, url = url))
+                            }
+                        }
+                    }
+                    return app.cnctv.data.playlist.CustomPlaylistValidator.normalizeList(parsed)
+                } catch (_: Exception) {
+                }
+            }
+            val legacyRaw = prefs.getString(KEY_CUSTOM_PLAYLIST_URLS, null) ?: return emptyList()
+            val legacyUrls = legacyRaw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            return app.cnctv.data.playlist.CustomPlaylistValidator.migrateLegacyUrls(legacyUrls)
         }
         set(value) {
-            val cleaned = value
-                .map { it.trim() }
-                .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
-                .distinct()
-                .take(10)
-                .joinToString("\n")
-            prefs.edit().putString(KEY_CUSTOM_PLAYLIST_URLS, cleaned).apply()
+            val cleaned = app.cnctv.data.playlist.CustomPlaylistValidator.normalizeList(value)
+            val arr = JSONArray()
+            cleaned.forEach { entry ->
+                arr.put(
+                    JSONObject()
+                        .put("name", entry.name)
+                        .put("url", entry.url)
+                )
+            }
+            val legacyJoined = cleaned.joinToString("\n") { it.url }
+            prefs.edit()
+                .putString(KEY_CUSTOM_PLAYLISTS_JSON, arr.toString())
+                .putString(KEY_CUSTOM_PLAYLIST_URLS, legacyJoined)
+                .apply()
+        }
+
+    var customPlaylistUrls: List<String>
+        get() = customPlaylists.map { it.url }
+        set(value) {
+            val existingByUrl = customPlaylists.associateBy { it.url.lowercase() }
+            val merged = value.mapIndexed { idx, rawUrl ->
+                val clean = rawUrl.trim()
+                val keptName = existingByUrl[clean.lowercase()]?.name
+                    ?: app.cnctv.data.playlist.CustomPlaylistValidator.defaultNameForUrl(clean, idx + 1)
+                app.cnctv.data.playlist.CustomPlaylistEntry(name = keptName, url = clean)
+            }
+            customPlaylists = merged
         }
 
     fun buildPlaylistConfig(): app.cnctv.data.repo.ExtraPlaylistConfig =
@@ -182,6 +217,26 @@ class SettingsStore(context: Context) {
     var liquidGlassEnabled: Boolean
         get() = prefs.getBoolean(KEY_LIQUID_GLASS_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_LIQUID_GLASS_ENABLED, value).apply()
+
+    var customThemeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CUSTOM_THEME_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_CUSTOM_THEME_ENABLED, value).apply()
+
+    fun effectiveAccentHex(): String =
+        if (customThemeEnabled) accentColorHex else "#0A84FF"
+
+    fun effectiveLiquidGlass(): Boolean =
+        if (customThemeEnabled) liquidGlassEnabled else true
+
+    fun effectiveOpacityPercent(): Int =
+        if (customThemeEnabled) bgOpacityPercent else 85
+
+    fun effectiveBlurRadius(): Int =
+        if (customThemeEnabled) overlayBlurRadius else 18
+
+    var sequentialChannelNumbers: Boolean
+        get() = prefs.getBoolean(KEY_SEQUENTIAL_CHANNEL_NUMBERS, true)
+        set(value) = prefs.edit().putBoolean(KEY_SEQUENTIAL_CHANNEL_NUMBERS, value).apply()
 
     var autoFailoverEnabled: Boolean
         get() = prefs.getBoolean(KEY_AUTO_FAILOVER_ENABLED, true)
@@ -359,6 +414,7 @@ class SettingsStore(context: Context) {
         private const val KEY_PUBLIC_IPTV_ENABLED = "extra_public_iptv_enabled"
         private const val KEY_PUBLIC_IPTV_COUNTRY = "extra_public_iptv_country"
         private const val KEY_CUSTOM_PLAYLIST_URLS = "extra_custom_playlist_urls"
+        private const val KEY_CUSTOM_PLAYLISTS_JSON = "extra_custom_playlists_json"
         private const val KEY_EXCLUDED_LANGUAGES = "excluded_languages"
         private const val KEY_HIDDEN_CATEGORIES = "hidden_categories"
         private const val KEY_CATEGORY_ORDER = "category_order"
@@ -370,6 +426,8 @@ class SettingsStore(context: Context) {
         private const val KEY_BG_OPACITY_PCT = "bg_opacity_pct"
         private const val KEY_OVERLAY_BLUR_RADIUS = "overlay_blur_radius"
         private const val KEY_LIQUID_GLASS_ENABLED = "liquid_glass_enabled"
+        private const val KEY_CUSTOM_THEME_ENABLED = "custom_theme_enabled"
+        private const val KEY_SEQUENTIAL_CHANNEL_NUMBERS = "sequential_channel_numbers"
         private const val KEY_AUTO_FAILOVER_ENABLED = "auto_failover_enabled"
         private const val KEY_SUBTITLES_ENABLED = "subtitles_enabled"
         private const val KEY_DEFAULT_QUALITY_HEIGHT = "default_quality_height"

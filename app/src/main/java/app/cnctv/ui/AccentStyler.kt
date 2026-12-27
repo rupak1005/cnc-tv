@@ -55,8 +55,16 @@ object AccentStyler {
         return Color.argb(Color.alpha(color), r, g, b)
     }
 
+    private fun mixColors(baseRgb: Int, tintColor: Int, ratio: Float): Int {
+        val inv = 1f - ratio
+        val r = (Color.red(baseRgb) * inv + Color.red(tintColor) * ratio).roundToInt().coerceIn(0, 255)
+        val g = (Color.green(baseRgb) * inv + Color.green(tintColor) * ratio).roundToInt().coerceIn(0, 255)
+        val b = (Color.blue(baseRgb) * inv + Color.blue(tintColor) * ratio).roundToInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
     /**
-     * Multi-layer Liquid Glass panel with deep sapphire-obsidian translucent fill,
+     * Multi-layer Liquid Glass panel with theme-tinted translucent fill, true 0%–100% opacity curve,
      * specular top reflection sheen, and crisp luminous hairline border.
      * Falls back to flat translucent dark surface when [liquidGlass] is false.
      */
@@ -64,32 +72,43 @@ object AccentStyler {
         opacityPercent: Int,
         cornerRadiiPx: FloatArray,
         strokePx: Int,
-        liquidGlass: Boolean = true
+        liquidGlass: Boolean = true,
+        accentColor: Int? = null
     ): Drawable {
         val pct = opacityPercent.coerceIn(0, 100) / 100f
         if (!liquidGlass) {
-            val alpha = (pct * 255f).toInt().coerceIn(0, 255)
+            val alpha = (pct * 246f).toInt().coerceIn(0, 246)
+            val baseDark = Color.rgb(9, 12, 16)
+            val tinted = if (accentColor != null) mixColors(baseDark, accentColor, 0.08f) else baseDark
             return GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadii = cornerRadiiPx
-                setColor(Color.argb(alpha, 7, 10, 14))
+                setColor(Color.argb(alpha, Color.red(tinted), Color.green(tinted), Color.blue(tinted)))
+                if (pct > 0f) {
+                    setStroke(strokePx.coerceAtLeast(1), Color.argb((26 + pct * 32f).toInt().coerceIn(0, 64), 255, 255, 255))
+                }
             }
         }
 
-        // iOS-style Liquid Glass: highly translucent crystalline base, glossy specular top reflection,
-        // subtle bottom caustic bounce, and luminous hairline rim stroke.
-        val baseTopAlpha = (38 + pct * 92f).toInt().coerceIn(28, 134)
-        val baseBotAlpha = (56 + pct * 108f).toInt().coerceIn(42, 162)
-        val sheenTopAlpha = (38 + pct * 30f).toInt().coerceIn(34, 72)
-        val sheenMidAlpha = (12 + pct * 10f).toInt().coerceIn(10, 26)
-        val causticAlpha = (16 + pct * 16f).toInt().coerceIn(14, 34)
-        val borderAlpha = (68 + pct * 38f).toInt().coerceIn(64, 118)
+        // True linear 0% -> 100% opacity response so Surface Opacity visibly transforms glass panels
+        val baseTopAlpha = (14 + pct * 218f).toInt().coerceIn(10, 234)
+        val baseBotAlpha = (24 + pct * 222f).toInt().coerceIn(18, 246)
+        val sheenTopAlpha = (24 + pct * 38f).toInt().coerceIn(20, 68)
+        val sheenMidAlpha = (8 + pct * 14f).toInt().coerceIn(6, 24)
+        val causticAlpha = (10 + pct * 18f).toInt().coerceIn(8, 30)
+        val borderAlpha = (56 + pct * 54f).toInt().coerceIn(52, 118)
+
+        val defaultTop = Color.rgb(24, 34, 52)
+        val defaultBot = Color.rgb(10, 16, 28)
+        val topRgb = if (accentColor != null) mixColors(defaultTop, accentColor, 0.22f) else defaultTop
+        val botRgb = if (accentColor != null) mixColors(defaultBot, accentColor, 0.14f) else defaultBot
+        val rimRgb = if (accentColor != null) mixColors(Color.WHITE, accentColor, 0.28f) else Color.WHITE
 
         val base = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(
-                Color.argb(baseTopAlpha, 26, 42, 68),
-                Color.argb(baseBotAlpha, 10, 18, 34)
+                Color.argb(baseTopAlpha, Color.red(topRgb), Color.green(topRgb), Color.blue(topRgb)),
+                Color.argb(baseBotAlpha, Color.red(botRgb), Color.green(botRgb), Color.blue(botRgb))
             )
         ).apply {
             shape = GradientDrawable.RECTANGLE
@@ -100,14 +119,17 @@ object AccentStyler {
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(
                 Color.argb(sheenTopAlpha, 255, 255, 255),
-                Color.argb(sheenMidAlpha, 224, 240, 255),
+                Color.argb(sheenMidAlpha, 230, 242, 255),
                 Color.argb(0, 255, 255, 255),
-                Color.argb(causticAlpha, 182, 224, 255)
+                Color.argb(causticAlpha, Color.red(rimRgb), Color.green(rimRgb), Color.blue(rimRgb))
             )
         ).apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadii = cornerRadiiPx
-            setStroke(strokePx.coerceAtLeast(1), Color.argb(borderAlpha, 255, 255, 255))
+            setStroke(
+                strokePx.coerceAtLeast(1),
+                Color.argb(borderAlpha, Color.red(rimRgb), Color.green(rimRgb), Color.blue(rimRgb))
+            )
         }
 
         return LayerDrawable(arrayOf(base, specular))
@@ -118,28 +140,45 @@ object AccentStyler {
     fun topRadii(radiusPx: Float): FloatArray =
         floatArrayOf(radiusPx, radiusPx, radiusPx, radiusPx, 0f, 0f, 0f, 0f)
 
-    fun glassBackdropDrawable(opacityPercent: Int, liquidGlass: Boolean = true): Drawable {
+    fun glassBackdropDrawable(
+        opacityPercent: Int,
+        liquidGlass: Boolean = true,
+        accentColor: Int? = null
+    ): Drawable {
         val pct = opacityPercent.coerceIn(0, 100) / 100f
         if (!liquidGlass) {
-            val alpha = (pct * 240f).toInt().coerceIn(0, 240)
+            val alpha = (pct * 246f).toInt().coerceIn(0, 246)
+            val baseDark = Color.rgb(8, 10, 14)
+            val tinted = if (accentColor != null) mixColors(baseDark, accentColor, 0.08f) else baseDark
             return GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                setColor(Color.argb(alpha, 7, 10, 14))
+                setColor(Color.argb(alpha, Color.red(tinted), Color.green(tinted), Color.blue(tinted)))
             }
         }
-        val topAlpha = (74 + pct * 96f).toInt().coerceIn(68, 176)
-        val botAlpha = (98 + pct * 104f).toInt().coerceIn(88, 204)
+        val topAlpha = (24 + pct * 214f).toInt().coerceIn(20, 240)
+        val botAlpha = (38 + pct * 210f).toInt().coerceIn(32, 248)
+        val defaultTop = Color.rgb(20, 32, 54)
+        val defaultBot = Color.rgb(8, 13, 24)
+        val defaultMid = Color.rgb(14, 24, 42)
+        val topRgb = if (accentColor != null) mixColors(defaultTop, accentColor, 0.24f) else defaultTop
+        val botRgb = if (accentColor != null) mixColors(defaultBot, accentColor, 0.14f) else defaultBot
+        val midRgb = if (accentColor != null) mixColors(defaultMid, accentColor, 0.18f) else defaultMid
         return GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(
-                Color.argb(topAlpha, 22, 38, 66),
-                Color.argb(botAlpha, 8, 14, 28),
-                Color.argb(topAlpha, 16, 30, 56)
+                Color.argb(topAlpha, Color.red(topRgb), Color.green(topRgb), Color.blue(topRgb)),
+                Color.argb(botAlpha, Color.red(botRgb), Color.green(botRgb), Color.blue(botRgb)),
+                Color.argb(topAlpha, Color.red(midRgb), Color.green(midRgb), Color.blue(midRgb))
             )
         )
     }
 
-    fun glassCardDrawable(radiusPx: Float, strokePx: Int, liquidGlass: Boolean = true): Drawable {
+    fun glassCardDrawable(
+        radiusPx: Float,
+        strokePx: Int,
+        liquidGlass: Boolean = true,
+        accentColor: Int? = null
+    ): Drawable {
         if (!liquidGlass) {
             return GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -147,20 +186,32 @@ object AccentStyler {
                 setColor(Color.parseColor("#1AFFFFFF"))
             }
         }
+        val rimRgb = if (accentColor != null) mixColors(Color.WHITE, accentColor, 0.30f) else Color.WHITE
+        val tintRgb = if (accentColor != null) mixColors(Color.parseColor("#DCEEFF"), accentColor, 0.35f) else Color.parseColor("#DCEEFF")
         val base = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.parseColor("#3DFFFFFF"), Color.parseColor("#14DCEEFF"))
+            intArrayOf(
+                Color.argb(62, 255, 255, 255),
+                Color.argb(26, Color.red(tintRgb), Color.green(tintRgb), Color.blue(tintRgb))
+            )
         ).apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusPx
         }
         val rim = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.parseColor("#47FFFFFF"), Color.parseColor("#0AFFFFFF"), Color.parseColor("#1AB8DCFF"))
+            intArrayOf(
+                Color.argb(72, 255, 255, 255),
+                Color.argb(10, 255, 255, 255),
+                Color.argb(30, Color.red(rimRgb), Color.green(rimRgb), Color.blue(rimRgb))
+            )
         ).apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusPx
-            setStroke(strokePx.coerceAtLeast(1), Color.parseColor("#6EFFFFFF"))
+            setStroke(
+                strokePx.coerceAtLeast(1),
+                Color.argb(110, Color.red(rimRgb), Color.green(rimRgb), Color.blue(rimRgb))
+            )
         }
         return LayerDrawable(arrayOf(base, rim))
     }

@@ -3,8 +3,9 @@
     android:id="@+id/setupOverlayRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F2070A0E"
+    android:background="#FA06080C"
     android:clickable="true"
+    android:elevation="28dp"
     android:focusable="false"
     android:padding="40dp">
 
@@ -77,12 +78,49 @@
             android:descendantFocusability="afterDescendants"
             android:focusable="false" />
 
+        <ScrollView
+            android:id="@+id/setupThemesScroll"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:fillViewport="false"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <GridLayout
+                android:id="@+id/setupThemesGrid"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:columnCount="2"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:useDefaultMargins="false" />
+        </ScrollView>
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
             android:gravity="end|center_vertical"
             android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnSetupSkip"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginEnd="12dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:paddingStart="20dp"
+                android:paddingEnd="20dp"
+                android:text="Skip"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/btnSetupBack"

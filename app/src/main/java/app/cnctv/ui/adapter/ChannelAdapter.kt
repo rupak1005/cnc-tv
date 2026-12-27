@@ -6,10 +6,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import app.cnctv.R
 import app.cnctv.data.model.Channel
 import app.cnctv.ui.AccentStyler
+import app.cnctv.ui.ChannelZapNavigator
 import app.cnctv.ui.image.ThumbLoader
 
 class ChannelAdapter(
@@ -23,13 +25,44 @@ class ChannelAdapter(
     private var favourites: Set<String> = emptySet()
     private var accentColor: Int = Color.parseColor("#0A84FF")
     private var liquidGlass: Boolean = true
+    private var infiniteScroll: Boolean = false
+    private var attachedRecyclerView: RecyclerView? = null
 
     init {
         setHasStableIds(true)
     }
 
-    override fun getItemId(position: Int): Long =
-        channels.getOrNull(position)?.normalizedName?.hashCode()?.toLong() ?: RecyclerView.NO_ID
+    override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
+        super.onAttachedToRecyclerView(recyclerView)
+        attachedRecyclerView = recyclerView
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        if (attachedRecyclerView === recyclerView) {
+            attachedRecyclerView = null
+        }
+        super.onDetachedFromRecyclerView(recyclerView)
+    }
+
+    private fun isInfiniteActive(): Boolean = infiniteScroll && channels.size > 1
+
+    private fun channelAt(position: Int): Channel =
+        channels[if (isInfiniteActive()) ChannelZapNavigator.circularIndex(position, channels.size) else position]
+
+    override fun getItemId(position: Int): Long {
+        if (isInfiniteActive()) return position.toLong()
+        return channels.getOrNull(position)?.normalizedName?.hashCode()?.toLong() ?: RecyclerView.NO_ID
+    }
+
+    fun anchorPositionFor(current: Channel?): Int {
+        if (channels.isEmpty()) return 0
+        val idx = ChannelZapNavigator.nearestIndexForChannel(channels, current)
+        return if (isInfiniteActive()) {
+            ChannelZapNavigator.centerAnchorPosition(channels.size, idx)
+        } else {
+            idx
+        }
+    }
 
     fun setAccentColor(color: Int) {
         if (accentColor == color) return
@@ -46,18 +79,35 @@ class ChannelAdapter(
     fun submit(
         newChannels: List<Channel>,
         playingName: String?,
-        favSet: Set<String>
+        favSet: Set<String>,
+        infiniteScroll: Boolean = false
     ) {
         channels = newChannels
         playingNormalizedName = playingName
         favourites = favSet
+        this.infiniteScroll = infiniteScroll && newChannels.size > 1
         notifyDataSetChanged()
     }
 
     fun updateState(playingName: String?, favSet: Set<String>) {
         playingNormalizedName = playingName
         favourites = favSet
-        if (channels.isNotEmpty()) {
+        if (channels.isEmpty()) return
+        if (isInfiniteActive()) {
+            val lm = attachedRecyclerView?.layoutManager as? LinearLayoutManager
+            if (lm != null) {
+                val first = lm.findFirstVisibleItemPosition()
+                val last = lm.findLastVisibleItemPosition()
+                val total = itemCount
+                if (first >= 0 && last >= first && total > 0) {
+                    val start = (first - 4).coerceAtLeast(0)
+                    val end = (last + 4).coerceAtMost(total - 1)
+                    notifyItemRangeChanged(start, end - start + 1, PAYLOAD_STATE)
+                    return
+                }
+            }
+            notifyDataSetChanged()
+        } else {
             notifyItemRangeChanged(0, channels.size, PAYLOAD_STATE)
         }
     }
@@ -72,7 +122,7 @@ class ChannelAdapter(
 
     override fun onBindViewHolder(holder: Holder, position: Int, payloads: MutableList<Any>) {
         if (payloads.contains(PAYLOAD_STATE)) {
-            val ch = channels[position]
+            val ch = channelAt(position)
             holder.liveDot.visibility =
                 if (ch.normalizedName == playingNormalizedName) View.VISIBLE else View.INVISIBLE
             holder.favIcon.visibility =
@@ -83,7 +133,7 @@ class ChannelAdapter(
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
-        val ch = channels[position]
+        val ch = channelAt(position)
         if (holder.boundAccent != accentColor || holder.boundGlass != liquidGlass) {
             holder.boundAccent = accentColor
             holder.boundGlass = liquidGlass
@@ -132,7 +182,8 @@ class ChannelAdapter(
         }
     }
 
-    override fun getItemCount(): Int = channels.size
+    override fun getItemCount(): Int =
+        if (isInfiniteActive()) ChannelZapNavigator.infiniteItemCount(channels.size) else channels.size
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
         var boundAccent: Int = Int.MIN_VALUE

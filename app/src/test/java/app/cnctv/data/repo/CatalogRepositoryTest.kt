@@ -1,6 +1,7 @@
 package app.cnctv.data.repo
 
 import app.cnctv.data.lang.LanguageClassifier
+import app.cnctv.data.model.Channel
 import app.cnctv.data.model.FilterMode
 import app.cnctv.data.model.RefreshInterval
 import org.junit.Assert.assertEquals
@@ -392,6 +393,24 @@ class CatalogRepositoryTest {
         val channels = repo.refreshFromManifests(listOf("$base/manifest.json")).getOrThrow()
         assertEquals(173, channels.first { it.name == "Aaj Tak" }.number)
         assertTrue(channels.all { it.number in 1..9999 })
+    }
+
+    @Test
+    fun renumberSequentially_removes_all_gaps_while_preserving_order() {
+        val raw = listOf(
+            Channel(5000, "Zee TV HD", "zeetvhd", "Entertainment", listOf("Hindi"), true, "", emptyList()),
+            Channel(144, "Star Plus", "starplus", "Entertainment", listOf("Hindi"), false, "", emptyList()),
+            Channel(15927, "Star Gold", "stargold", "Movies", listOf("Hindi"), true, "", emptyList()),
+            Channel(0, "Live Match", "livematch", "Sports", listOf("English"), true, "", emptyList()),
+            Channel(173, "Aaj Tak", "aajtak", "News", listOf("Hindi"), false, "", emptyList())
+        )
+        val renumbered = CatalogRepository.renumberSequentially(raw)
+        val numbered = renumbered.filter { it.number > 0 }
+        assertEquals(listOf(1, 2, 3, 4), numbered.map { it.number })
+        assertEquals(listOf("Star Plus", "Aaj Tak", "Zee TV HD", "Star Gold"), numbered.map { it.name })
+        // Non-positive live event entry keeps number 0
+        assertEquals(0, renumbered.first { it.name == "Live Match" }.number)
+        assertEquals(emptyList<Channel>(), CatalogRepository.renumberSequentially(emptyList()))
     }
 
     @Test

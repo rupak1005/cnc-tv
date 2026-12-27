@@ -16,7 +16,9 @@ class NumberPadOverlay(
     private val rootView: View,
     private val lookupPreview: (Int) -> Channel?,
     private val onSubmitNumber: (Int) -> Unit,
-    private val onClose: () -> Unit
+    private val onClose: () -> Unit,
+    private val getMaxDigits: () -> Int = { 6 },
+    private val getChannelSummary: () -> String = { "" }
 ) {
 
     private val display: TextView = rootView.findViewById(R.id.numPadDisplay)
@@ -72,16 +74,18 @@ class NumberPadOverlay(
         }
     }
 
-    fun applyTheme(liquidGlassEnabled: Boolean, opacityPercent: Int) {
+    fun applyTheme(liquidGlassEnabled: Boolean, opacityPercent: Int, accentColor: Int? = null) {
         liquidGlass = liquidGlassEnabled
         val d = context.resources.displayMetrics.density
+        val resolvedAccent = accentColor ?: this.accentColor
         rootView.background = AccentStyler.glassPanelDrawable(
             opacityPercent = opacityPercent,
             cornerRadiiPx = AccentStyler.uniformRadii(22f * d),
             strokePx = (1f * d).toInt().coerceAtLeast(1),
-            liquidGlass = liquidGlassEnabled
+            liquidGlass = liquidGlassEnabled,
+            accentColor = resolvedAccent
         )
-        applyAccent(accentColor)
+        applyAccent(resolvedAccent)
     }
 
     fun isVisible(): Boolean = rootView.visibility == View.VISIBLE
@@ -119,7 +123,8 @@ class NumberPadOverlay(
                 }
             }
             else -> {
-                if (buffer.length < 4) {
+                val maxDigits = getMaxDigits().coerceIn(4, 7)
+                if (buffer.length < maxDigits) {
                     buffer.append(label)
                     updateDisplay()
                 }
@@ -130,7 +135,7 @@ class NumberPadOverlay(
     private fun updateDisplay() {
         if (buffer.isEmpty()) {
             display.text = "Enter #"
-            preview.text = ""
+            preview.text = getChannelSummary()
             return
         }
         display.text = buffer.toString()

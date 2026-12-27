@@ -118,6 +118,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private lateinit var rootContainer: View
     private lateinit var playerSurface: SurfaceView
     private lateinit var playerTexture: TextureView
+    private lateinit var backdropFrostScrim: View
     private lateinit var loadingOverlay: View
     private lateinit var loadingCard: View
     private lateinit var loadingChannelThumb: ImageView
@@ -376,6 +377,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         rootContainer = findViewById(R.id.rootContainer)
         playerSurface = findViewById(R.id.playerSurface)
         playerTexture = findViewById(R.id.playerTexture)
+        backdropFrostScrim = findViewById(R.id.backdropFrostScrim)
         loadingOverlay = findViewById(R.id.loadingOverlay)
         loadingCard = findViewById(R.id.loadingCard)
         loadingChannelThumb = findViewById(R.id.loadingChannelThumb)
@@ -2345,27 +2347,48 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private fun updateVideoSurfaceAndBlur() {
-        val canBlur = SettingsOverlay.isBlurSupported(this) && settings.effectiveLiquidGlass()
-        val blurRadius = if (canBlur) settings.effectiveBlurRadius() else 0
-        val useBlur = blurRadius > 0 && !isInPipMode
-        val targetSurfaceVis = if (useBlur) View.GONE else View.VISIBLE
-        val targetTextureVis = if (useBlur) View.VISIBLE else View.GONE
+        val glass = settings.effectiveLiquidGlass()
+        val desiredRadius = if (glass) settings.effectiveBlurRadius() else 0
+        val canGpuBlur = SettingsOverlay.isBlurSupported(this) && glass
+        val useGpuBlur = canGpuBlur && desiredRadius > 0 && !isInPipMode
+        val targetSurfaceVis = if (useGpuBlur) View.GONE else View.VISIBLE
+        val targetTextureVis = if (useGpuBlur) View.VISIBLE else View.GONE
         if (playerSurface.visibility != targetSurfaceVis) {
             playerSurface.visibility = targetSurfaceVis
         }
         if (playerTexture.visibility != targetTextureVis) {
             playerTexture.visibility = targetTextureVis
         }
-        playerManager.setUseTextureView(useBlur)
+        playerManager.setUseTextureView(useGpuBlur)
+        val showOverlayEffect = uiState != UiState.FULLSCREEN && !isInPipMode && desiredRadius > 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (useBlur && uiState != UiState.FULLSCREEN) {
-                val r = blurRadius.toFloat()
+            if (useGpuBlur && showOverlayEffect) {
+                val r = desiredRadius.toFloat()
                 playerTexture.setRenderEffect(
                     RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP)
                 )
             } else {
                 playerTexture.setRenderEffect(null)
             }
+        }
+        // On Fire TV Stick / Android TV < 12 (or when GPU RenderEffect is unavailable),
+        // render a smooth theme-tinted frosted scrim behind overlays scaled by blur level.
+        if (showOverlayEffect && !useGpuBlur) {
+            val accent = AccentStyler.parseColor(settings.effectiveAccentHex())
+            val alpha = when {
+                desiredRadius >= 32 -> 170
+                desiredRadius >= 18 -> 124
+                else -> 76
+            }
+            val r = (Color.red(accent) * 0.16f + 10f).toInt().coerceIn(0, 255)
+            val g = (Color.green(accent) * 0.16f + 14f).toInt().coerceIn(0, 255)
+            val b = (Color.blue(accent) * 0.16f + 22f).toInt().coerceIn(0, 255)
+            backdropFrostScrim.setBackgroundColor(Color.argb(alpha, r, g, b))
+            if (backdropFrostScrim.visibility != View.VISIBLE) {
+                backdropFrostScrim.visibility = View.VISIBLE
+            }
+        } else if (backdropFrostScrim.visibility != View.GONE) {
+            backdropFrostScrim.visibility = View.GONE
         }
     }
 

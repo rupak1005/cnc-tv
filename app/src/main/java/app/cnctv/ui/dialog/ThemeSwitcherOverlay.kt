@@ -151,8 +151,9 @@ class ThemeSwitcherOverlay(
     fun syncOrientationLayout() {
         val dm = context.resources.displayMetrics
         val narrow = dm.widthPixels < (680f * d)
-        val pad = ((if (narrow) 18f else 28f) * d).roundToInt()
-        rootView.setPadding(pad, pad, pad, pad)
+        val padH = ((if (narrow) 18f else 42f) * d).roundToInt()
+        val padV = ((if (narrow) 18f else 24f) * d).roundToInt()
+        rootView.setPadding(padH, padV, padH, padV)
         columns.orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
 
         val pLp = previewColumn.layoutParams as LinearLayout.LayoutParams
@@ -171,13 +172,13 @@ class ThemeSwitcherOverlay(
         } else {
             pLp.width = 0
             pLp.height = LinearLayout.LayoutParams.MATCH_PARENT
-            pLp.weight = 0.45f
-            pLp.marginEnd = (28f * d).roundToInt()
+            pLp.weight = 0.43f
+            pLp.marginEnd = (26f * d).roundToInt()
             pLp.bottomMargin = 0
 
             cLp.width = 0
             cLp.height = LinearLayout.LayoutParams.MATCH_PARENT
-            cLp.weight = 0.55f
+            cLp.weight = 0.57f
             presetGrid.columnCount = 2
         }
         previewColumn.layoutParams = pLp
@@ -224,7 +225,7 @@ class ThemeSwitcherOverlay(
         presetGrid.removeAllViews()
         val cards = LinkedHashMap<String, View>()
         val checks = LinkedHashMap<String, TextView>()
-        val gap = (10f * d).roundToInt()
+        val gap = (8f * d).roundToInt()
 
         ThemePresets.PRESETS.forEachIndexed { idx, preset ->
             val (card, check) = createPresetCard(preset)
@@ -244,11 +245,12 @@ class ThemeSwitcherOverlay(
         presetCardViews = cards
         presetCheckViews = checks
 
-        // 2. Accent color swatch tokens + custom hex button
+        // 2. Accent color swatch tokens + custom hex button (compact so all fit cleanly on TV)
         accentRow.removeAllViews()
         val swatches = LinkedHashMap<String, View>()
-        val swatchSize = (36f * d).roundToInt()
-        val swatchGap = (10f * d).roundToInt()
+        val isNarrow = context.resources.displayMetrics.widthPixels < (680f * d)
+        val swatchSize = ((if (isNarrow) 34f else 28f) * d).roundToInt()
+        val swatchGap = ((if (isNarrow) 9f else 6f) * d).roundToInt()
         AccentStyler.PRESETS.forEach { preset ->
             val dot = View(context).apply {
                 isClickable = true
@@ -305,32 +307,28 @@ class ThemeSwitcherOverlay(
         }
         opacityChipViews = opChips
 
-        // 4. Blur chips (only on supported Android 12+ non-low-RAM devices)
-        if (blurSupported) {
-            blurHeader.visibility = View.VISIBLE
-            blurRow.visibility = View.VISIBLE
-            blurRow.removeAllViews()
-            val blChips = LinkedHashMap<Int, TextView>()
-            ThemePresets.BLUR_STEPS.forEachIndexed { idx, radius ->
-                val chip = createStepChip(ThemePresets.blurLabel(radius)) {
-                    draftEnabled = true
-                    draft = draft.copy(
-                        blurRadius = radius,
-                        liquidGlass = if (radius > 0) true else draft.liquidGlass
-                    )
-                    renderDraft()
-                }
-                val lp = LinearLayout.LayoutParams(0, (38f * d).roundToInt(), 1f).apply {
-                    marginEnd = if (idx < ThemePresets.BLUR_STEPS.lastIndex) (8f * d).roundToInt() else 0
-                }
-                blurRow.addView(chip, lp)
-                blChips[radius] = chip
+        // 4. Blur chips — always shown on TV/Fire TV Stick & phones (GPU RenderEffect on API 31+, frosted haze on API 24–30)
+        blurHeader.visibility = View.VISIBLE
+        blurRow.visibility = View.VISIBLE
+        blurHeader.text = if (blurSupported) "BACKDROP BLUR" else "BACKDROP BLUR · FROSTED MODE"
+        blurRow.removeAllViews()
+        val blChips = LinkedHashMap<Int, TextView>()
+        ThemePresets.BLUR_STEPS.forEachIndexed { idx, radius ->
+            val chip = createStepChip(ThemePresets.blurLabel(radius)) {
+                draftEnabled = true
+                draft = draft.copy(
+                    blurRadius = radius,
+                    liquidGlass = if (radius > 0) true else draft.liquidGlass
+                )
+                renderDraft()
             }
-            blurChipViews = blChips
-        } else {
-            blurHeader.visibility = View.GONE
-            blurRow.visibility = View.GONE
+            val lp = LinearLayout.LayoutParams(0, (36f * d).roundToInt(), 1f).apply {
+                marginEnd = if (idx < ThemePresets.BLUR_STEPS.lastIndex) (8f * d).roundToInt() else 0
+            }
+            blurRow.addView(chip, lp)
+            blChips[radius] = chip
         }
+        blurChipViews = blChips
 
         attachFocusScale(toggleEnabledBtn, 1.04f)
         attachFocusScale(finishGlassBtn, 1.02f)
@@ -340,8 +338,8 @@ class ThemeSwitcherOverlay(
     }
 
     private fun createPresetCard(preset: ThemePreset): Pair<View, TextView> {
-        val padH = (12f * d).roundToInt()
-        val padV = (11f * d).roundToInt()
+        val padH = (11f * d).roundToInt()
+        val padV = (9f * d).roundToInt()
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             isClickable = true
@@ -500,17 +498,19 @@ class ThemeSwitcherOverlay(
         }
         previewStage.background = stageBg
 
-        // Live backdrop blur preview behind the mock glass banner
+        // Smooth full-bleed feathered ambient glow (never a hard unblurred circle on API < 31 / Fire TV Stick!)
+        AccentStyler.applyRoundedPosterClip(previewStage, radiusDp = 20f, withRim = false)
         val glowShape = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
+            shape = GradientDrawable.RECTANGLE
             gradientType = GradientDrawable.RADIAL_GRADIENT
-            gradientRadius = 150f * d
+            gradientRadius = 175f * d
             colors = intArrayOf(
-                Color.argb(if (norm.liquidGlass) 180 else 70, Color.red(accentInt), Color.green(accentInt), Color.blue(accentInt)),
-                Color.argb(if (norm.liquidGlass) 95 else 20, 255, 255, 255),
+                Color.argb(if (norm.liquidGlass) 115 else 42, Color.red(accentInt), Color.green(accentInt), Color.blue(accentInt)),
+                Color.argb(if (norm.liquidGlass) 52 else 18, Color.red(accentInt), Color.green(accentInt), Color.blue(accentInt)),
+                Color.argb(if (norm.liquidGlass) 18 else 6, 255, 255, 255),
                 Color.TRANSPARENT
             )
-            setGradientCenter(0.28f, 0.42f)
+            setGradientCenter(0.32f, 0.45f)
         }
         previewGlow.background = glowShape
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -523,10 +523,10 @@ class ThemeSwitcherOverlay(
         }
         previewGlow.alpha = when {
             !norm.liquidGlass -> 0.25f
-            norm.blurRadius >= 32 -> 0.95f
-            norm.blurRadius >= 18 -> 0.78f
-            norm.blurRadius >= 8 -> 0.62f
-            else -> 0.50f
+            norm.blurRadius >= 32 -> 1f
+            norm.blurRadius >= 18 -> 0.85f
+            norm.blurRadius >= 8 -> 0.68f
+            else -> 0.45f
         }
 
         // Mini badge & contrast badge
@@ -580,7 +580,7 @@ class ThemeSwitcherOverlay(
         swatchSurface.background = swatchCircle(AccentStyler.parseColor(surfacePreviewHex), Color.parseColor("#4DFFFFFF"))
         swatchAccent.background = swatchCircle(accentInt, Color.parseColor("#66FFFFFF"))
         swatchText.background = swatchCircle(onAccentInt, Color.parseColor("#4DFFFFFF"))
-        val blurText = if (blurSupported && norm.liquidGlass) " · Blur ${ThemePresets.blurLabel(norm.blurRadius)}" else ""
+        val blurText = if (norm.liquidGlass) " · Blur ${ThemePresets.blurLabel(norm.blurRadius)}" else ""
         tokenReadout.text = "${norm.accentHex} · Opacity ${norm.opacityPercent}%$blurText"
 
         // Preset cards
@@ -671,14 +671,12 @@ class ThemeSwitcherOverlay(
         }
 
         // Blur chips
-        if (blurSupported) {
-            blurHeader.alpha = if (norm.liquidGlass) 1f else 0.45f
-            blurChipViews.forEach { (radius, chip) ->
-                val active = norm.liquidGlass && norm.blurRadius == radius
-                chip.alpha = if (norm.liquidGlass) 1f else 0.45f
-                chip.background = toggleChipBackground(active, accentInt, 10f * d)
-                chip.setTextColor(toggleChipTextColor(active, onAccentInt))
-            }
+        blurHeader.alpha = if (norm.liquidGlass) 1f else 0.45f
+        blurChipViews.forEach { (radius, chip) ->
+            val active = norm.liquidGlass && norm.blurRadius == radius
+            chip.alpha = if (norm.liquidGlass) 1f else 0.45f
+            chip.background = toggleChipBackground(active, accentInt, 10f * d)
+            chip.setTextColor(toggleChipTextColor(active, onAccentInt))
         }
 
         // Footer buttons
@@ -786,9 +784,7 @@ class ThemeSwitcherOverlay(
             settings.accentColorHex = norm.accentHex
             settings.liquidGlassEnabled = norm.liquidGlass
             settings.bgOpacityPercent = norm.opacityPercent
-            if (blurSupported) {
-                settings.overlayBlurRadius = if (norm.liquidGlass) norm.blurRadius else 0
-            }
+            settings.overlayBlurRadius = if (norm.liquidGlass) norm.blurRadius else 0
         }
         val label = if (!draftEnabled) {
             "Default Theme (Custom OFF)"

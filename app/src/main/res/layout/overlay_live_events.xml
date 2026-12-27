@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:background="@drawable/bg_events_backdrop"
     android:clickable="true"
-    android:elevation="18dp"
+    android:elevation="24dp"
     android:focusable="false"
     android:visibility="gone">
 

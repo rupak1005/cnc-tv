@@ -3,8 +3,9 @@
     android:id="@+id/settingsOverlayRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#E6070A0E"
+    android:background="#F5070A0E"
     android:clickable="true"
+    android:elevation="24dp"
     android:focusable="false"
     android:orientation="vertical"
     android:padding="36dp">

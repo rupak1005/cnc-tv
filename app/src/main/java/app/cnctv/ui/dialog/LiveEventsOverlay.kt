@@ -151,7 +151,7 @@ class LiveEventsOverlay(
     fun applyTheme(liquidGlassEnabled: Boolean, accent: Int, opacityPercent: Int = 85) {
         liquidGlass = liquidGlassEnabled
         accentColor = accent
-        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlassEnabled, accent)
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent.coerceAtLeast(92), liquidGlassEnabled, accent)
         styleNavButtons()
         styleFilterChips()
     }

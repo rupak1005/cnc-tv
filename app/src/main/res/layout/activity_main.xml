@@ -20,6 +20,15 @@
         android:focusable="false"
         android:visibility="gone" />
 
+    <!-- Frosted haze scrim fallback for Fire TV Stick / Android TV < 12 where RenderEffect is unavailable -->
+    <View
+        android:id="@+id/backdropFrostScrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:focusable="false"
+        android:visibility="gone" />
+
     <!-- Liquid Glass Loading Backdrop (prevents black screen on startup, zap, and failover) -->
     <FrameLayout
         android:id="@+id/loadingOverlay"

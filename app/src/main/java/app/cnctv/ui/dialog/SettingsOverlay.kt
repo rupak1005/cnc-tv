@@ -131,7 +131,8 @@ class SettingsOverlay(
 
     fun applyTheme(liquidGlass: Boolean, opacityPercent: Int, accentColor: Int? = null) {
         adapter.setLiquidGlass(liquidGlass)
-        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlass, accentColor)
+        // Keep full-screen Settings readable on both phone & TV even when user picks low panel opacity (e.g. 20%)
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent.coerceAtLeast(92), liquidGlass, accentColor)
     }
 
     fun isVisible(): Boolean = rootView.visibility == View.VISIBLE

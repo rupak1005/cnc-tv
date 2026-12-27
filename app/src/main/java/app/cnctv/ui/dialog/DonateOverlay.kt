@@ -87,7 +87,7 @@ class DonateOverlay(
         liquidGlass = liquidGlassEnabled
         val d = context.resources.displayMetrics.density
         val resolvedAccent = accentColor ?: this.accentColor
-        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent, liquidGlassEnabled, resolvedAccent)
+        rootView.background = AccentStyler.glassBackdropDrawable(opacityPercent.coerceAtLeast(92), liquidGlassEnabled, resolvedAccent)
         rootView.findViewById<View>(R.id.donateCryptoCard)?.background =
             AccentStyler.glassCardDrawable(22f * d, (1f * d).toInt().coerceAtLeast(1), liquidGlassEnabled, resolvedAccent)
         applyAccent(resolvedAccent)

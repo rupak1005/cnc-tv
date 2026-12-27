@@ -1,0 +1,18 @@
+<resources>
+    <color name="tv_bg">#000000</color>
+    <color name="tv_focus_pill">#0A84FF</color>
+    <color name="tv_scrim_dark">#E60B0E13</color>
+    <color name="tv_text_primary">#FFFFFF</color>
+    <color name="tv_text_secondary">#B3FFFFFF</color>
+    <color name="tv_live_dot">#FF3B30</color>
+    <color name="tv_brand_red">#D32F2F</color>
+
+    <!-- Liquid Glass palette -->
+    <color name="glass_tint_deep">#C70B1220</color>
+    <color name="glass_surface">#1EFFFFFF</color>
+    <color name="glass_surface_strong">#2EFFFFFF</color>
+    <color name="glass_stroke">#42FFFFFF</color>
+    <color name="glass_stroke_bright">#99FFFFFF</color>
+    <color name="glass_sheen_top">#29FFFFFF</color>
+    <color name="glass_sheen_bottom">#05FFFFFF</color>
+</resources>

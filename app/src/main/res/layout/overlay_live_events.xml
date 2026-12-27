@@ -1,0 +1,258 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/liveEventsRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_events_backdrop"
+    android:clickable="true"
+    android:elevation="18dp"
+    android:focusable="false"
+    android:visibility="gone">
+
+    <!-- Main Container: TV/Landscape uses left rail; Portrait uses bottom pill nav -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal"
+        android:padding="16dp">
+
+        <!-- LANDSCAPE / TV: Left Liquid Glass Rail -->
+        <LinearLayout
+            android:id="@+id/eventsLeftRail"
+            android:layout_width="132dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="18dp"
+            android:background="@drawable/bg_events_rail"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="10dp">
+
+            <TextView
+                android:id="@+id/railBtnEvents"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginBottom="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:text="Events"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/railBtnSports"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginBottom="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:text="Sports"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/railBtnTvChannels"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginBottom="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:text="TV channels"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/railBtnSearch"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginBottom="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:text="Search"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <View
+                android:layout_width="1dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/railBtnRefresh"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:text="Refresh"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Main Poster Rows Content Area -->
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <!-- Header -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="@font/google_sans"
+                    android:includeFontPadding="false"
+                    android:text="Live Events"
+                    android:textColor="#FFFFFF"
+                    android:textSize="24sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/eventsUpdatedHint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="10dp"
+                    android:fontFamily="@font/google_sans"
+                    android:includeFontPadding="false"
+                    android:text="Updating..."
+                    android:textColor="#A6FFFFFF"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/portraitEvSearchBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="@font/google_sans"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="Search"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- Horizontally scrollable Filter Pills (centered vertically with zero clipping) -->
+            <HorizontalScrollView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="14dp"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/eventsFilterChipsRow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <!-- Vertical list of provider-grouped horizontal poster rows (Image 2 style) -->
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/eventsSectionsRecycler"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:clipChildren="false"
+                android:clipToPadding="false"
+                android:descendantFocusability="afterDescendants"
+                android:focusable="false"
+                android:paddingTop="4dp"
+                android:paddingBottom="14dp" />
+
+            <!-- Empty state text -->
+            <TextView
+                android:id="@+id/eventsEmptyText"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:fontFamily="@font/google_sans"
+                android:gravity="center"
+                android:text="Loading live events..."
+                android:textColor="#B3FFFFFF"
+                android:textSize="15sp"
+                android:visibility="gone" />
+
+            <!-- PORTRAIT / PHONE: Floating Bottom Pill Nav -->
+            <LinearLayout
+                android:id="@+id/portraitEvBottomNav"
+                android:layout_width="match_parent"
+                android:layout_height="52dp"
+                android:layout_marginStart="14dp"
+                android:layout_marginTop="8dp"
+                android:layout_marginEnd="14dp"
+                android:background="@drawable/bg_events_rail"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="5dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/bottomBtnEvents"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="@font/google_sans"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:text="Events"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/bottomBtnSports"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="@font/google_sans"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:text="Sports"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/bottomBtnTv"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="@font/google_sans"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:text="TV"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

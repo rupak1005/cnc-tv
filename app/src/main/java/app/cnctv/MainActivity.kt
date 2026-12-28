@@ -310,7 +310,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         repository = CatalogRepository(File(filesDir, "catalog_cache.json"), classifier)
         liveEventsRepo = LiveEventsRepository(File(filesDir, "live_events_cache.json"))
         thumbLoader = ThumbLoader(File(cacheDir, "thumb_cache"))
-        recorder = StreamRecorder(this, this)
 
         bindViews()
         playerSurface.setSecure(false)
@@ -329,6 +328,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             initialSubtitlesEnabled = settings.subtitlesEnabled,
             initialStreamFormatPriority = settings.streamFormatPriority
         )
+        recorder = StreamRecorder(this, this, playerManager.recordingHttpClient)
         setupAdapters()
         setupBannerActions()
         setupSearchInput()
@@ -1238,10 +1238,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             true
         }
+        var pendingSearchRunnable: Runnable? = null
         val searchWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
                 if (!isSearchMode) return
                 val query = s?.toString()?.trim().orEmpty()
                 if (query.isEmpty()) {
@@ -1249,18 +1251,23 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     menuAdapter.submitList(emptyList())
                     return
                 }
-                val results = repository.filterChannels(
-                    channels = allChannels,
-                    filterMode = FilterMode.Search(query),
-                    excludedLanguages = settings.excludedLanguages,
-                    favourites = settings.favourites,
-                    recentNames = settings.recentlyViewed
-                )
-                searchPreviewResults = results
-                val searchItems = results.take(40).map { ch ->
-                    MenuItem("search_ch:${ch.normalizedName}", ch.name, iconForCategory(ch.category), "${ch.number}")
+                val task = Runnable {
+                    if (!isSearchMode) return@Runnable
+                    val results = repository.filterChannels(
+                        channels = allChannels,
+                        filterMode = FilterMode.Search(query),
+                        excludedLanguages = settings.excludedLanguages,
+                        favourites = settings.favourites,
+                        recentNames = settings.recentlyViewed
+                    )
+                    searchPreviewResults = results
+                    val searchItems = results.take(40).map { ch ->
+                        MenuItem("search_ch:${ch.normalizedName}", ch.name, iconForCategory(ch.category), "${ch.number}")
+                    }
+                    menuAdapter.submitList(searchItems)
                 }
-                menuAdapter.submitList(searchItems)
+                pendingSearchRunnable = task
+                mainHandler.postDelayed(task, 100L)
             }
         }
         searchEditText.addTextChangedListener(searchWatcher)

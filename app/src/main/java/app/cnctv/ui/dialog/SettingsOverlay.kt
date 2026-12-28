@@ -1324,7 +1324,7 @@ class SettingsOverlay(
                     }
                     is app.cnctv.data.playlist.CustomPlaylistValidation.Valid -> {
                         val savedEntry = validation.entry
-                        if (isEdit && editingIndex != null && editingIndex in latestList.indices) {
+                        if (editingIndex != null && editingIndex in latestList.indices) {
                             latestList[editingIndex] = savedEntry
                             settings.customPlaylists = latestList
                             renderPage(Page.CUSTOM_PLAYLIST_DETAIL, resetFocus = false)

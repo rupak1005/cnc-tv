@@ -78,16 +78,12 @@ class ZeeRepository(
     }
 
     private fun fetchFreshTokens(): List<FreshToken> {
-        val pool = Executors.newFixedThreadPool(2)
+        val pool = app.cnctv.data.repo.SharedNetworkPool.ioExecutor
         val merged = ArrayList<FreshToken>(1024)
-        try {
-            val f2 = pool.submit(Callable { fetchTextSafe(COOKIE2_JSON_URL) })
-            val f1 = pool.submit(Callable { fetchTextSafe(COOKIE_JSON_URL) })
-            try { f2.get()?.let { merged.addAll(parseCookieFeed(it)) } } catch (_: Throwable) {}
-            try { f1.get()?.let { merged.addAll(parseCookieFeed(it)) } } catch (_: Throwable) {}
-        } finally {
-            pool.shutdownNow()
-        }
+        val f2 = pool.submit(Callable { fetchTextSafe(COOKIE2_JSON_URL) })
+        val f1 = pool.submit(Callable { fetchTextSafe(COOKIE_JSON_URL) })
+        try { f2.get()?.let { merged.addAll(parseCookieFeed(it)) } } catch (_: Throwable) {}
+        try { f1.get()?.let { merged.addAll(parseCookieFeed(it)) } } catch (_: Throwable) {}
         if (merged.isEmpty()) return emptyList()
         return dedupeFreshestTokens(merged).also { fresh ->
             synchronized(tokenLock) {
@@ -568,9 +564,11 @@ class ZeeRepository(
             return lower.substring(idx + marker.length).substringBefore('/').trim()
         }
 
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]")
+
         private fun normalizeName(s: String): String =
             s.lowercase()
                 .replace("&", "and")
-                .replace(Regex("[^a-z0-9]"), "")
+                .replace(NON_ALNUM_REGEX, "")
     }
 }

@@ -38,7 +38,7 @@ class ThumbLoader(private val diskCacheDir: File? = null) {
 
     private val executor = Executors.newFixedThreadPool(4)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var diskTrimCounter = 0
+    private val diskTrimCounter = java.util.concurrent.atomic.AtomicInteger(0)
 
     init {
         diskCacheDir?.let {
@@ -60,13 +60,14 @@ class ThumbLoader(private val diskCacheDir: File? = null) {
         logoPaddingPx: Int = 0,
         onResult: ((Boolean) -> Unit)? = null
     ) {
-        imageView.tag = url
+        val cacheKey = if (url.isBlank()) "" else "$url#${reqWidth}x$reqHeight"
+        imageView.tag = cacheKey
         if (url.isBlank()) {
             applyEmptyState(imageView, fallbackBgColor)
             onResult?.invoke(false)
             return
         }
-        cache.get(url)?.let { cached ->
+        cache.get(cacheKey)?.let { cached ->
             applyLoadedThumb(imageView, cached, autoFit, fallbackBgColor, logoPaddingPx)
             onResult?.invoke(true)
             return
@@ -75,12 +76,12 @@ class ThumbLoader(private val diskCacheDir: File? = null) {
         if (executor.isShutdown) return
         try {
             executor.execute {
-                if (imageView.tag != url) return@execute
+                if (imageView.tag != cacheKey) return@execute
                 val bmp = readFromDiskCache(url, reqWidth, reqHeight)
                     ?: fetchScaledBitmapAndCache(url, reqWidth, reqHeight)
                 if (bmp == null) {
                     mainHandler.post {
-                        if (imageView.tag == url) {
+                        if (imageView.tag == cacheKey) {
                             applyEmptyState(imageView, fallbackBgColor)
                             onResult?.invoke(false)
                         }
@@ -89,9 +90,9 @@ class ThumbLoader(private val diskCacheDir: File? = null) {
                 }
                 val (fitKind, edgeColor) = analyzeFit(bmp)
                 val entry = CachedThumb(bmp, fitKind, edgeColor)
-                cache.put(url, entry)
+                cache.put(cacheKey, entry)
                 mainHandler.post {
-                    if (imageView.tag == url) {
+                    if (imageView.tag == cacheKey) {
                         applyLoadedThumb(imageView, entry, autoFit, fallbackBgColor, logoPaddingPx)
                         onResult?.invoke(true)
                     }
@@ -128,8 +129,7 @@ class ThumbLoader(private val diskCacheDir: File? = null) {
         try {
             if (!dir.exists()) dir.mkdirs()
             f.writeBytes(bytes)
-            diskTrimCounter++
-            if (diskTrimCounter % 40 == 0) {
+            if (diskTrimCounter.incrementAndGet() % 40 == 0) {
                 val files = dir.listFiles() ?: return
                 if (files.size > MAX_DISK_ENTRIES) {
                     files.sortBy { it.lastModified() }

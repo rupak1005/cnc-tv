@@ -39,33 +39,59 @@ class MenuAdapter(
     }
 
     fun submitList(newItems: List<MenuItem>) {
+        val oldItems = items
         items = newItems
-        notifyDataSetChanged()
+        if (oldItems.isEmpty() || newItems.isEmpty()) {
+            notifyDataSetChanged()
+            return
+        }
+        val diff = androidx.recyclerview.widget.DiffUtil.calculateDiff(
+            object : androidx.recyclerview.widget.DiffUtil.Callback() {
+                override fun getOldListSize(): Int = oldItems.size
+                override fun getNewListSize(): Int = newItems.size
+                override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                    oldItems[oldItemPosition].id == newItems[newItemPosition].id
+                override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                    oldItems[oldItemPosition] == newItems[newItemPosition]
+            },
+            /* detectMoves = */ false
+        )
+        diff.dispatchUpdatesTo(this)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val view = LayoutInflater.from(parent.context)
             .inflate(R.layout.item_menu_row, parent, false)
-        return Holder(view)
+        return Holder(view).apply {
+            itemView.setOnClickListener { boundItem?.let(onItemClick) }
+        }
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val item = items[position]
-        val r = 24f * holder.itemView.resources.displayMetrics.density
-        holder.itemView.background = AccentStyler.pillBackground(accentColor, r, liquidGlass = liquidGlass)
-        holder.title.setTextColor(AccentStyler.pillTextColor(accentColor))
+        holder.boundItem = item
+        if (holder.boundAccent != accentColor || holder.boundGlass != liquidGlass) {
+            holder.boundAccent = accentColor
+            holder.boundGlass = liquidGlass
+            val r = 24f * holder.itemView.resources.displayMetrics.density
+            holder.itemView.background = AccentStyler.pillBackground(accentColor, r, liquidGlass = liquidGlass)
+            val tint = AccentStyler.pillTextColor(accentColor)
+            holder.title.setTextColor(tint)
+            holder.icon.imageTintList = tint
+            holder.count.setTextColor(AccentStyler.pillTextColor(accentColor, Color.parseColor("#99FFFFFF")))
+        }
         holder.icon.setImageResource(item.iconRes)
-        holder.icon.imageTintList = AccentStyler.pillTextColor(accentColor)
         holder.title.text = item.title
         holder.count.text = item.countLabel
-        holder.count.setTextColor(AccentStyler.pillTextColor(accentColor, Color.parseColor("#99FFFFFF")))
         holder.count.visibility = if (item.countLabel.isEmpty()) View.GONE else View.VISIBLE
-        holder.itemView.setOnClickListener { onItemClick(item) }
     }
 
     override fun getItemCount(): Int = items.size
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        var boundItem: MenuItem? = null
+        var boundAccent: Int = Int.MIN_VALUE
+        var boundGlass: Boolean = false
         val icon: ImageView = view.findViewById(R.id.menuItemIcon)
         val title: TextView = view.findViewById(R.id.menuItemTitle)
         val count: TextView = view.findViewById(R.id.menuItemCount)

@@ -208,13 +208,15 @@ object StreamResolver {
             }
     }
 
+    private val HD_TOKEN_REGEX = Regex("(^|[^a-z])hd([^a-z]|$)")
+
     private fun hlsQualityRank(title: String, url: String): Int {
         val text = "$title $url".lowercase()
         return when {
             text.contains("full hd") || text.contains("fullhd") ||
                 text.contains("fhd") || text.contains("1080") ||
                 text.contains("4k") || text.contains("2160") || text.contains("uhd") -> 0
-            text.contains("720") || Regex("(^|[^a-z])hd([^a-z]|$)").containsMatchIn(text) -> 1
+            text.contains("720") || HD_TOKEN_REGEX.containsMatchIn(text) -> 1
             else -> 2
         }
     }

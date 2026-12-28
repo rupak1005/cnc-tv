@@ -118,7 +118,7 @@ class TvPlayerManager(
     private val ioExecutor = Executors.newCachedThreadPool()
     private val session = PlaybackSession()
     private val healthTracker = ServerHealthTracker()
-    private val activeHttpConn = AtomicReference<HttpURLConnection?>(null)
+    private val activeBridgeCall = AtomicReference<okhttp3.Call?>(null)
     private var currentFallbackFuture: Future<*>? = null
     private var prefetchFuture: Future<*>? = null
     private var pendingPrefetchRunnable: Runnable? = null
@@ -174,6 +174,11 @@ class TvPlayerManager(
     private val dashOkHttpClient: OkHttpClient = sharedOkHttpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    val recordingHttpClient: OkHttpClient = sharedOkHttpClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
         .build()
 
     // Dedicated HTTP/1.1 fallback client for DASH/MPD servers that reset HTTP/2 streams
@@ -803,14 +808,7 @@ class TvPlayerManager(
         currentFallbackFuture = null
         prefetchFuture?.cancel(true)
         prefetchFuture = null
-        activeHttpConn.getAndSet(null)?.let { conn ->
-            ioExecutor.execute {
-                try {
-                    conn.disconnect()
-                } catch (_: Exception) {
-                }
-            }
-        }
+        activeBridgeCall.getAndSet(null)?.cancel()
     }
 
     private fun isDrmError(error: PlaybackException): Boolean = when (error.errorCode) {
@@ -882,35 +880,34 @@ class TvPlayerManager(
     ): List<PlaybackCandidate> {
         if (!session.isActiveGeneration(gen)) return emptyList()
         if (source.addonBase.isBlank() || source.rawCncId.isBlank()) return emptyList()
-        var conn: HttpURLConnection? = null
+        var call: okhttp3.Call? = null
         val addonHostKey = ServerHealthTracker.extractHostKey(source.addonBase)
         return try {
             val encodedId = URLEncoder.encode(source.rawCncId, "UTF-8")
             val ep = "${source.addonBase}/stream/tv/$encodedId.json"
-            conn = (URL(ep).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 3_500
-                readTimeout = 3_500
-                setRequestProperty("User-Agent", "cnc-tv/1.0 (AndroidTV)")
-            }
-            activeHttpConn.set(conn)
-            if (conn.responseCode in 200..299 && session.isActiveGeneration(gen)) {
-                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                healthTracker.recordSuccess(addonHostKey)
-                StreamResolver.parseBridgeStreamResponse(body, sourceIdx, source.provider)
-            } else {
-                healthTracker.recordFailure(addonHostKey)
-                emptyList()
+            val req = Request.Builder()
+                .url(ep)
+                .get()
+                .header("User-Agent", "cnc-tv/1.0 (AndroidTV)")
+                .build()
+            call = fastOkHttpClient.newCall(req)
+            activeBridgeCall.set(call)
+            call.execute().use { resp ->
+                if (resp.isSuccessful && session.isActiveGeneration(gen)) {
+                    val body = resp.body?.string().orEmpty()
+                    healthTracker.recordSuccess(addonHostKey)
+                    StreamResolver.parseBridgeStreamResponse(body, sourceIdx, source.provider)
+                } else {
+                    healthTracker.recordFailure(addonHostKey)
+                    emptyList()
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Bridge lookup failed for ${source.provider}: ${e.message}")
             healthTracker.recordFailure(addonHostKey)
             emptyList()
         } finally {
-            activeHttpConn.compareAndSet(conn, null)
-            try {
-                conn?.disconnect()
-            } catch (_: Exception) {
-            }
+            activeBridgeCall.compareAndSet(call, null)
         }
     }
 

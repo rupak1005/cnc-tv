@@ -254,8 +254,8 @@ class LiveEventsRepository(
                 if (c.optString("type", "") != "tv") continue
                 val id = c.optString("id", "").trim()
                 val rawName = c.optString("name", id)
-                    .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
-                    .replace(Regex("\\s*\\(tv\\)\\s*$", RegexOption.IGNORE_CASE), "")
+                    .replace(EMOJI_STRIP_REGEX, "")
+                    .replace(TV_SUFFIX_REGEX, "")
                     .trim()
                 if (isLiveEventsCatalog(id, rawName)) return true
             }
@@ -280,33 +280,35 @@ class LiveEventsRepository(
                 if (c.optString("type", "") != "tv") continue
                 val id = c.optString("id", "").trim()
                 val rawName = c.optString("name", id)
-                    .replace(Regex("[\\p{So}\\p{Cs}]+"), "")
-                    .replace(Regex("\\s*\\(tv\\)\\s*$", RegexOption.IGNORE_CASE), "")
+                    .replace(EMOJI_STRIP_REGEX, "")
+                    .replace(TV_SUFFIX_REGEX, "")
                     .trim()
                 if (isLiveEventsCatalog(id, rawName)) {
                     eventCatalogs.add(id to rawName.ifBlank { prettyProviderTitle(id) })
                 }
             }
 
-            val catPool = Executors.newFixedThreadPool(eventCatalogs.size.coerceIn(1, 6))
-            try {
-                val catFutures = catPool.invokeAll(
-                    eventCatalogs.map { (catId, displayTitle) ->
-                        Callable {
-                            val body = httpGet("$addonBase/catalog/tv/$catId.json") ?: return@Callable emptyList()
-                            parseManifestLiveEventsCatalog(body, addonBase, nowMs, displayTitle)
-                        }
-                    },
-                    10,
-                    TimeUnit.SECONDS
-                )
+            if (eventCatalogs.isNotEmpty()) {
+                val catPool = app.cnctv.data.repo.SharedNetworkPool.ioExecutor
+                val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                val catFutures = eventCatalogs.map { (catId, displayTitle) ->
+                    catPool.submit(Callable {
+                        val body = httpGet("$addonBase/catalog/tv/$catId.json") ?: return@Callable emptyList()
+                        parseManifestLiveEventsCatalog(body, addonBase, nowMs, displayTitle)
+                    })
+                }
                 for (f in catFutures) {
-                    if (f.isDone && !f.isCancelled) {
-                        collected.addAll(runCatching { f.get() }.getOrDefault(emptyList()))
+                    val remainingNanos = deadlineNanos - System.nanoTime()
+                    if (remainingNanos <= 0L) {
+                        f.cancel(true)
+                        continue
+                    }
+                    try {
+                        collected.addAll(f.get(remainingNanos, TimeUnit.NANOSECONDS))
+                    } catch (_: Throwable) {
+                        f.cancel(true)
                     }
                 }
-            } finally {
-                catPool.shutdownNow()
             }
         }
         return collected
@@ -355,6 +357,11 @@ class LiveEventsRepository(
             "LivXow", "AK47Sports", "CrexiFy", "GeeSports", "More Live Sports"
         )
 
+        private val EMOJI_STRIP_REGEX = Regex("[\\p{So}\\p{Cs}]+")
+        private val LEADING_EMOJI_WS_REGEX = Regex("^[\\p{So}\\p{Cs}\\s]+")
+        private val TV_SUFFIX_REGEX = Regex("\\s*\\(tv\\)\\s*$", RegexOption.IGNORE_CASE)
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]")
+
         const val AUTO_REFRESH_INTERVAL_MS = 60_000L
 
         /**
@@ -377,8 +384,8 @@ class LiveEventsRepository(
         }
 
         private fun eventMatchKey(e: LiveEvent): String {
-            val a = e.homeName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
-            val b = e.awayName.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+            val a = e.homeName.lowercase(Locale.US).replace(NON_ALNUM_REGEX, "")
+            val b = e.awayName.lowercase(Locale.US).replace(NON_ALNUM_REGEX, "")
             val pair = if (a <= b) "$a|$b" else "$b|$a"
             return "${e.sport.lowercase(Locale.US)}:$pair"
         }
@@ -461,7 +468,7 @@ class LiveEventsRepository(
                     val info = obj.optJSONObject("eventInfo")
 
                     val rawTitle = obj.optString("title", meta.optString("name", ""))
-                        .replace(Regex("^[\\p{So}\\p{Cs}\\s]+"), "")
+                        .replace(LEADING_EMOJI_WS_REGEX, "")
                         .trim()
                     if (rawTitle.isBlank()) continue
 

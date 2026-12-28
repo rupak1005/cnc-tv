@@ -28,6 +28,7 @@ class LanguageClassifier(rulesJson: String) {
     fun hasExactRule(name: String): Boolean {
         val key = normalizeKey(name)
         if (key in exactRules) return true
+        if (!hasPotentialSuffix(key)) return false
         val stripped = key.replace(SUFFIX_REGEX, "").trim()
         return stripped.isNotEmpty() && stripped in exactRules
     }
@@ -37,52 +38,103 @@ class LanguageClassifier(rulesJson: String) {
         exactRules[key]?.let { return it }
 
         // Strip trailing Digital / HD / Plus suffixes to match known base channels
-        val stripped = key
-            .replace(SUFFIX_REGEX, "")
-            .trim()
-        if (stripped.isNotEmpty()) {
-            exactRules[stripped]?.let { return it }
+        if (hasPotentialSuffix(key)) {
+            val stripped = key
+                .replace(SUFFIX_REGEX, "")
+                .trim()
+            if (stripped.isNotEmpty()) {
+                exactRules[stripped]?.let { return it }
+            }
         }
 
-        for ((pattern, lang) in KEYWORD_RULES) {
-            if (pattern.containsMatchIn(key)) {
-                return listOf(lang)
+        for (i in KEYWORD_RULES.indices) {
+            val rule = KEYWORD_RULES[i]
+            if (rule.first.containsMatchIn(key)) {
+                return rule.second
             }
         }
 
         if (category.equals("Educational", ignoreCase = true) &&
             (key.contains("swayam") || key.contains("vidya"))
         ) {
-            return listOf("Hindi", "English")
+            return HINDI_ENGLISH_LIST
         }
 
-        return listOf("Others")
+        return OTHERS_LIST
     }
 
     companion object {
-        private val WHITESPACE_REGEX = Regex("\\s+")
         private val SUFFIX_REGEX = Regex("\\b(digital|hd\\+?|sd)\\b")
+        private val OTHERS_LIST = listOf("Others")
+        private val HINDI_ENGLISH_LIST = listOf("Hindi", "English")
 
-        private val KEYWORD_RULES = listOf(
-            Regex("\\b(tamil|tamizh|thirai|seithigal|thanthi|puthiya|kalaignar|jaya|polimer|vijay)\\b") to "Tamil",
-            Regex("\\b(telugu|cinemalu|maa|etv|gemini|sakshi|ntv|abn|v6)\\b") to "Telugu",
-            Regex("\\b(kannada|suvarna|udaya|chandana|siri|kasturi)\\b") to "Kannada",
-            Regex("\\b(malayalam|asianet|mazhavil|manorama|kairali|mathrubhumi|surya|keralam|amrita|kaumudy)\\b") to "Malayalam",
-            Regex("\\b(marathi|pravah|majha|taas|saam|lokshahi|pudhari|talkies)\\b") to "Marathi",
-            Regex("\\b(bengali|bangla|jalsha|ananda|ghanta|aath|kolkata|rupashi|sangeet bangla)\\b") to "Bengali",
-            Regex("\\b(gujarati|gujarat|asmita|girnar|kalak|sandesh|mantavya|vande gujarat)\\b") to "Gujarati",
-            Regex("\\b(punjabi|panjab|punjab|sanjha|ptc|tashan|pitaara|balle)\\b") to "Punjabi",
-            Regex("\\b(odia|oriya|kalinga|kanak|tarang|sarthak|otv|prameya|alankar|kiran)\\b") to "Odia",
-            Regex("\\b(bhojpuri|biskope|mahua|anjan)\\b") to "Bhojpuri",
-            Regex("\\b(assamese|assam|asom|prag|pratidin|jonack|rang|ramdhenu)\\b") to "Assamese",
-            Regex("\\b(urdu|kashir|munsif|salaam|tehzeeb)\\b") to "Urdu",
-            Regex("\\b(haryanvi)\\b") to "Haryanvi",
-            Regex("\\b(nepali|nepal)\\b") to "Nepali",
-            Regex("\\b(hindi|bharat|aaj tak|khabar|samachar|bhakti|aagam|sanskar|satsang|utsav|bharatvarsh|navbharat)\\b") to "Hindi",
-            Regex("\\b(english|cnn|bbc|wion|bloomberg|aljazeera|al jazeera|euronews|france 24|nhk|eurosport|movies now|mnx|romedy|pix)\\b") to "English"
+        private val KEYWORD_RULES = arrayOf(
+            Regex("\\b(tamil|tamizh|thirai|seithigal|thanthi|puthiya|kalaignar|jaya|polimer|vijay)\\b") to listOf("Tamil"),
+            Regex("\\b(telugu|cinemalu|maa|etv|gemini|sakshi|ntv|abn|v6)\\b") to listOf("Telugu"),
+            Regex("\\b(kannada|suvarna|udaya|chandana|siri|kasturi)\\b") to listOf("Kannada"),
+            Regex("\\b(malayalam|asianet|mazhavil|manorama|kairali|mathrubhumi|surya|keralam|amrita|kaumudy)\\b") to listOf("Malayalam"),
+            Regex("\\b(marathi|pravah|majha|taas|saam|lokshahi|pudhari|talkies)\\b") to listOf("Marathi"),
+            Regex("\\b(bengali|bangla|jalsha|ananda|ghanta|aath|kolkata|rupashi|sangeet bangla)\\b") to listOf("Bengali"),
+            Regex("\\b(gujarati|gujarat|asmita|girnar|kalak|sandesh|mantavya|vande gujarat)\\b") to listOf("Gujarati"),
+            Regex("\\b(punjabi|panjab|punjab|sanjha|ptc|tashan|pitaara|balle)\\b") to listOf("Punjabi"),
+            Regex("\\b(odia|oriya|kalinga|kanak|tarang|sarthak|otv|prameya|alankar|kiran)\\b") to listOf("Odia"),
+            Regex("\\b(bhojpuri|biskope|mahua|anjan)\\b") to listOf("Bhojpuri"),
+            Regex("\\b(assamese|assam|asom|prag|pratidin|jonack|rang|ramdhenu)\\b") to listOf("Assamese"),
+            Regex("\\b(urdu|kashir|munsif|salaam|tehzeeb)\\b") to listOf("Urdu"),
+            Regex("\\b(haryanvi)\\b") to listOf("Haryanvi"),
+            Regex("\\b(nepali|nepal)\\b") to listOf("Nepali"),
+            Regex("\\b(hindi|bharat|aaj tak|khabar|samachar|bhakti|aagam|sanskar|satsang|utsav|bharatvarsh|navbharat)\\b") to listOf("Hindi"),
+            Regex("\\b(english|cnn|bbc|wion|bloomberg|aljazeera|al jazeera|euronews|france 24|nhk|eurosport|movies now|mnx|romedy|pix)\\b") to listOf("English")
         )
 
-        fun normalizeKey(raw: String): String =
-            raw.lowercase().replace(WHITESPACE_REGEX, " ").trim()
+        private fun hasPotentialSuffix(key: String): Boolean =
+            key.contains("hd") || key.contains("sd") || key.contains("digital")
+
+        fun normalizeKey(raw: String): String {
+            val len = raw.length
+            var start = 0
+            var end = len
+            while (start < end && raw[start].isWhitespace()) start++
+            while (end > start && raw[end - 1].isWhitespace()) end--
+            if (start == end) return ""
+
+            var needsRebuild = start > 0 || end < len
+            var prevSpace = false
+            if (!needsRebuild) {
+                for (i in start until end) {
+                    val c = raw[i]
+                    if (c.isUpperCase()) {
+                        needsRebuild = true
+                        break
+                    }
+                    if (c.isWhitespace()) {
+                        if (c != ' ' || prevSpace) {
+                            needsRebuild = true
+                            break
+                        }
+                        prevSpace = true
+                    } else {
+                        prevSpace = false
+                    }
+                }
+            }
+            if (!needsRebuild) return raw
+
+            val sb = StringBuilder(end - start)
+            prevSpace = false
+            for (i in start until end) {
+                val c = raw[i]
+                if (c.isWhitespace()) {
+                    if (!prevSpace) {
+                        sb.append(' ')
+                        prevSpace = true
+                    }
+                } else {
+                    sb.append(c.lowercaseChar())
+                    prevSpace = false
+                }
+            }
+            return sb.toString()
+        }
     }
 }

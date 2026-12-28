@@ -27,6 +27,9 @@ class ChannelAdapter(
     private var liquidGlass: Boolean = true
     private var infiniteScroll: Boolean = false
     private var attachedRecyclerView: RecyclerView? = null
+    private val metaCache = java.util.IdentityHashMap<Channel, BoundRowMeta>()
+
+    private class BoundRowMeta(val numberText: String, val metaText: String, val linksText: String?)
 
     init {
         setHasStableIds(true)
@@ -82,10 +85,44 @@ class ChannelAdapter(
         favSet: Set<String>,
         infiniteScroll: Boolean = false
     ) {
+        val oldChannels = channels
+        val oldPlaying = playingNormalizedName
+        val oldFavs = favourites
+        val wasInfinite = isInfiniteActive()
+        val nowInfinite = infiniteScroll && newChannels.size > 1
+
         channels = newChannels
         playingNormalizedName = playingName
         favourites = favSet
-        this.infiniteScroll = infiniteScroll && newChannels.size > 1
+        this.infiniteScroll = nowInfinite
+        metaCache.clear()
+
+        if (!wasInfinite && !nowInfinite && oldChannels.isNotEmpty() && newChannels.isNotEmpty() &&
+            oldChannels.size <= DIFF_LIMIT && newChannels.size <= DIFF_LIMIT
+        ) {
+            val diff = androidx.recyclerview.widget.DiffUtil.calculateDiff(
+                object : androidx.recyclerview.widget.DiffUtil.Callback() {
+                    override fun getOldListSize(): Int = oldChannels.size
+                    override fun getNewListSize(): Int = newChannels.size
+                    override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                        oldChannels[oldItemPosition].normalizedName == newChannels[newItemPosition].normalizedName
+                    override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                        val o = oldChannels[oldItemPosition]
+                        val n = newChannels[newItemPosition]
+                        if (o.number != n.number || o.name != n.name || o.category != n.category ||
+                            o.isHd != n.isHd || o.poster != n.poster || o.languages != n.languages ||
+                            o.sources.size != n.sources.size
+                        ) return false
+                        val playingSame = (o.normalizedName == oldPlaying) == (n.normalizedName == playingName)
+                        val favSame = (o.normalizedName in oldFavs) == (n.normalizedName in favSet)
+                        return playingSame && favSame
+                    }
+                },
+                /* detectMoves = */ false
+            )
+            diff.dispatchUpdatesTo(this)
+            return
+        }
         notifyDataSetChanged()
     }
 
@@ -117,12 +154,24 @@ class ChannelAdapter(
             .inflate(R.layout.item_channel_row, parent, false)
         return Holder(view).also { holder ->
             AccentStyler.applyRoundedPosterClip(holder.thumb, radiusDp = 9f)
+            holder.itemView.setOnClickListener {
+                holder.boundChannel?.let(onChannelClick)
+            }
+            holder.itemView.setOnLongClickListener {
+                val ch = holder.boundChannel ?: return@setOnLongClickListener false
+                onChannelLongClick(ch)
+                true
+            }
+            holder.favIcon.setOnClickListener {
+                holder.boundChannel?.let(onChannelLongClick)
+            }
         }
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int, payloads: MutableList<Any>) {
         if (payloads.contains(PAYLOAD_STATE)) {
             val ch = channelAt(position)
+            holder.boundChannel = ch
             holder.liveDot.visibility =
                 if (ch.normalizedName == playingNormalizedName) View.VISIBLE else View.INVISIBLE
             holder.favIcon.visibility =
@@ -134,6 +183,7 @@ class ChannelAdapter(
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val ch = channelAt(position)
+        holder.boundChannel = ch
         if (holder.boundAccent != accentColor || holder.boundGlass != liquidGlass) {
             holder.boundAccent = accentColor
             holder.boundGlass = liquidGlass
@@ -149,12 +199,20 @@ class ChannelAdapter(
             holder.meta.setTextColor(AccentStyler.pillTextColor(accentColor, Color.parseColor("#99FFFFFF")))
         }
 
-        holder.number.text = ch.number.toString()
+        val rowMeta = metaCache[ch] ?: run {
+            val linkCount = ch.sources.sumOf { it.streams.size }.coerceAtLeast(ch.sources.size)
+            BoundRowMeta(
+                numberText = ch.number.toString(),
+                metaText = "${ch.category} • ${ch.languages.joinToString(", ")}",
+                linksText = if (linkCount > 1) "$linkCount Links" else null
+            ).also { metaCache[ch] = it }
+        }
+
+        holder.number.text = rowMeta.numberText
         holder.name.text = ch.name
-        holder.meta.text = "${ch.category} • ${ch.languages.joinToString(", ")}"
-        val linkCount = ch.sources.sumOf { it.streams.size }.coerceAtLeast(ch.sources.size)
-        if (linkCount > 1) {
-            holder.linksBadge.text = "$linkCount Links"
+        holder.meta.text = rowMeta.metaText
+        if (rowMeta.linksText != null) {
+            holder.linksBadge.text = rowMeta.linksText
             holder.linksBadge.visibility = View.VISIBLE
         } else {
             holder.linksBadge.visibility = View.GONE
@@ -164,7 +222,6 @@ class ChannelAdapter(
             if (ch.normalizedName == playingNormalizedName) View.VISIBLE else View.INVISIBLE
         holder.favIcon.visibility =
             if (ch.normalizedName in favourites) View.VISIBLE else View.GONE
-        holder.favIcon.setOnClickListener { onChannelLongClick(ch) }
 
         val logoPadPx = (4f * holder.itemView.resources.displayMetrics.density).toInt()
         thumbLoader.load(
@@ -174,18 +231,13 @@ class ChannelAdapter(
             reqHeight = 100,
             logoPaddingPx = logoPadPx
         )
-
-        holder.itemView.setOnClickListener { onChannelClick(ch) }
-        holder.itemView.setOnLongClickListener {
-            onChannelLongClick(ch)
-            true
-        }
     }
 
     override fun getItemCount(): Int =
         if (isInfiniteActive()) ChannelZapNavigator.infiniteItemCount(channels.size) else channels.size
 
     class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        var boundChannel: Channel? = null
         var boundAccent: Int = Int.MIN_VALUE
         var boundGlass: Boolean = false
         val liveDot: View = view.findViewById(R.id.channelLiveDot)
@@ -200,5 +252,6 @@ class ChannelAdapter(
 
     companion object {
         private const val PAYLOAD_STATE = "state"
+        private const val DIFF_LIMIT = 2_500
     }
 }

@@ -32,8 +32,16 @@ import javax.crypto.spec.SecretKeySpec
 
 class StreamRecorder(
     private val context: Context,
-    private val listener: Listener
+    private val listener: Listener,
+    okHttpClient: okhttp3.OkHttpClient? = null
 ) {
+
+    private val httpClient: okhttp3.OkHttpClient = okHttpClient ?: okhttp3.OkHttpClient.Builder()
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
 
     interface Listener {
         fun onRecordingStarted(channelName: String)
@@ -87,7 +95,7 @@ class StreamRecorder(
                 val isFmp4 = initialPlaylist?.contains("#EXT-X-MAP:") == true
                 val useDemuxedMuxer = audioVariantUrl != null
 
-                val safeName = channel.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(32)
+                val safeName = channel.name.replace(SAFE_NAME_REGEX, "_").take(32)
                 val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
                 mainHandler.post {
@@ -96,7 +104,7 @@ class StreamRecorder(
                     mainHandler.postDelayed(timerTickRunnable, 1_000L)
                 }
 
-                if (useDemuxedMuxer && audioVariantUrl != null) {
+                if (useDemuxedMuxer) {
                     val fileName = "${safeName}_$ts.mp4"
                     val tmpMuxFile = File(context.cacheDir, "rec_mux_${System.currentTimeMillis()}.mp4")
                     try {
@@ -327,15 +335,15 @@ class StreamRecorder(
                             mediaSeq = seqCursor
                         }
                         line.startsWith("#EXT-X-MAP:") -> {
-                            val mapUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
+                            val mapUri = URI_ATTR_REGEX.find(line)?.groupValues?.get(1)
                             if (!mapUri.isNullOrBlank() && initBytes == null) {
                                 initBytes = fetchBytes(resolveUrl(variantUrl, mapUri), target.userAgent, target.cookie, target.headers)
                             }
                         }
                         line.startsWith("#EXT-X-KEY:") -> {
-                            currentKeyMethod = Regex("""METHOD=([^,]+)""").find(line)?.groupValues?.get(1)?.trim()
-                            currentKeyUri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
-                            currentKeyIv = Regex("""IV=0x([0-9a-fA-F]+)""").find(line)?.groupValues?.get(1)
+                            currentKeyMethod = METHOD_ATTR_REGEX.find(line)?.groupValues?.get(1)?.trim()
+                            currentKeyUri = URI_ATTR_REGEX.find(line)?.groupValues?.get(1)
+                            currentKeyIv = IV_ATTR_REGEX.find(line)?.groupValues?.get(1)
                             if (currentKeyMethod != null && currentKeyMethod != "NONE" && currentKeyMethod != "AES-128") {
                                 throw IllegalStateException("Encrypted stream ($currentKeyMethod) cannot be recorded")
                             }
@@ -636,7 +644,7 @@ class StreamRecorder(
             val line = raw.trim()
             when {
                 line.startsWith("#EXT-X-MAP:") -> {
-                    val uri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.get(1)
+                    val uri = URI_ATTR_REGEX.find(line)?.groupValues?.get(1)
                     if (!uri.isNullOrBlank()) initUrl = resolveUrl(playlistUrl, uri)
                 }
                 line.isNotEmpty() && !line.startsWith("#") -> {
@@ -740,8 +748,8 @@ class StreamRecorder(
         for (raw in lines) {
             val l = raw.trim()
             if (l.startsWith("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO")) {
-                val grp = Regex("""GROUP-ID="([^"]+)"""").find(l)?.groupValues?.get(1)
-                val uri = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)
+                val grp = GROUP_ID_ATTR_REGEX.find(l)?.groupValues?.get(1)
+                val uri = URI_ATTR_REGEX.find(l)?.groupValues?.get(1)
                 val isDefault = l.contains("DEFAULT=YES")
                 if (!grp.isNullOrBlank() && !uri.isNullOrBlank() && (isDefault || grp !in audioGroups)) {
                     audioGroups[grp] = resolveUrl(masterUrl, uri)
@@ -752,9 +760,16 @@ class StreamRecorder(
         for (i in lines.indices) {
             val l = lines[i].trim()
             if (l.startsWith("#EXT-X-STREAM-INF")) {
-                val bw = Regex("""BANDWIDTH=(\d+)""").find(l)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                val audioGrp = Regex("""AUDIO="([^"]+)"""").find(l)?.groupValues?.get(1)
-                val next = lines.drop(i + 1).firstOrNull { it.trim().isNotEmpty() && !it.trim().startsWith("#") }?.trim()
+                val bw = BANDWIDTH_ATTR_REGEX.find(l)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val audioGrp = AUDIO_ATTR_REGEX.find(l)?.groupValues?.get(1)
+                var next: String? = null
+                for (j in (i + 1) until lines.size) {
+                    val candidate = lines[j].trim()
+                    if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
+                        next = candidate
+                        break
+                    }
+                }
                 if (next != null && bw >= bestBw) {
                     bestBw = bw
                     bestUrl = resolveUrl(masterUrl, next)
@@ -822,26 +837,25 @@ class StreamRecorder(
         cookie: String,
         headers: Map<String, String> = emptyMap()
     ): ByteArray? {
-        var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8_000
-                readTimeout = 10_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", ua.ifBlank { StreamResolver.JTV_DEFAULT_UA })
-                if (cookie.isNotBlank()) setRequestProperty("Cookie", cookie)
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            val req = okhttp3.Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", ua.ifBlank { StreamResolver.JTV_DEFAULT_UA })
+                .apply {
+                    if (cookie.isNotBlank()) header("Cookie", cookie)
+                    headers.forEach { (k, v) ->
+                        if (v.isNotEmpty() && !k.equals("User-Agent", ignoreCase = true) && !k.equals("Cookie", ignoreCase = true)) {
+                            header(k, v)
+                        }
+                    }
+                }
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes() else null
             }
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.use { it.readBytes() }
-            } else null
         } catch (_: Exception) {
             null
-        } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Exception) {
-            }
         }
     }
 
@@ -859,5 +873,15 @@ class StreamRecorder(
         } catch (_: Exception) {
             null
         }
+    }
+
+    companion object {
+        private val SAFE_NAME_REGEX = Regex("[^a-zA-Z0-9._-]")
+        private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
+        private val METHOD_ATTR_REGEX = Regex("""METHOD=([^,]+)""")
+        private val IV_ATTR_REGEX = Regex("""IV=0x([0-9a-fA-F]+)""")
+        private val GROUP_ID_ATTR_REGEX = Regex("""GROUP-ID="([^"]+)"""")
+        private val BANDWIDTH_ATTR_REGEX = Regex("""BANDWIDTH=(\d+)""")
+        private val AUDIO_ATTR_REGEX = Regex("""AUDIO="([^"]+)"""")
     }
 }

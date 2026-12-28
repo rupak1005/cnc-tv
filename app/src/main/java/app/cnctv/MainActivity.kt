@@ -71,7 +71,6 @@ import app.cnctv.ui.adapter.MenuAdapter
 import app.cnctv.ui.adapter.MenuItem
 import app.cnctv.ui.adapter.SimplePillAdapter
 import app.cnctv.ui.adapter.SimplePillItem
-import app.cnctv.ui.dialog.DonateOverlay
 import app.cnctv.ui.dialog.LiveEventsOverlay
 import app.cnctv.ui.dialog.NumberPadOverlay
 import app.cnctv.ui.dialog.SettingsOverlay
@@ -98,7 +97,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         LIVE_EVENTS,
         SETTINGS,
         THEME_SWITCHER,
-        DONATE,
         SETUP
     }
 
@@ -198,7 +196,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private lateinit var settingsOverlay: SettingsOverlay
     private lateinit var liveEventsOverlay: LiveEventsOverlay
     private lateinit var themeSwitcherOverlay: ThemeSwitcherOverlay
-    private lateinit var donateOverlay: DonateOverlay
     private lateinit var numberPadOverlay: NumberPadOverlay
     private lateinit var setupOverlay: SetupOverlay
 
@@ -310,7 +307,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         repository = CatalogRepository(File(filesDir, "catalog_cache.json"), classifier)
         liveEventsRepo = LiveEventsRepository(File(filesDir, "live_events_cache.json"))
         thumbLoader = ThumbLoader(File(cacheDir, "thumb_cache"))
-        recorder = StreamRecorder(this, this)
 
         bindViews()
         playerSurface.setSecure(false)
@@ -329,6 +325,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             initialSubtitlesEnabled = settings.subtitlesEnabled,
             initialStreamFormatPriority = settings.streamFormatPriority
         )
+        recorder = StreamRecorder(this, this, playerManager.recordingHttpClient)
         setupAdapters()
         setupBannerActions()
         setupSearchInput()
@@ -517,7 +514,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 showToast(if (enabled) "Auto Server Failover: ON" else "Auto Server Failover: OFF")
             },
             onToggleChameleon = { toggleChameleonMode() },
-            onOpenDonate = { setUiState(UiState.DONATE) },
             onOpenThemeSwitcher = { setUiState(UiState.THEME_SWITCHER) },
             onToast = { msg -> showToast(msg) },
             onClearCache = {
@@ -531,13 +527,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             onClose = { setUiState(UiState.TV_GUIDE) }
         )
         settingsOverlay.attachHost(this)
-
-        donateOverlay = DonateOverlay(
-            context = this,
-            rootView = findViewById(R.id.donateInclude),
-            onToast = { msg -> showToast(msg) },
-            onClose = { setUiState(UiState.SETTINGS) }
-        )
 
         themeSwitcherOverlay = ThemeSwitcherOverlay(
             context = this,
@@ -710,22 +699,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 card.layoutParams = lp
             }
         }
-        findViewById<LinearLayout>(R.id.donateColumnsContainer)?.let { cols ->
-            val targetOrient = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            if (cols.orientation != targetOrient) cols.orientation = targetOrient
-            findViewById<View>(R.id.donateCryptoCard)?.let { card ->
-                val lp = card.layoutParams as LinearLayout.LayoutParams
-                val targetW = if (narrow) LinearLayout.LayoutParams.MATCH_PARENT else (420f * d).roundToInt()
-                val targetH = if (narrow) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT
-                val targetTop = if (narrow) (16f * d).roundToInt() else 0
-                if (lp.width != targetW || lp.height != targetH || lp.topMargin != targetTop) {
-                    lp.width = targetW
-                    lp.height = targetH
-                    lp.topMargin = targetTop
-                    card.layoutParams = lp
-                }
-            }
-        }
     }
 
     private fun setupVideoTouchAndGestures() {
@@ -892,7 +865,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         channelAdapter.setAccentColor(color)
         trackPickerAdapter.setAccentColor(color)
         settingsOverlay.applyAccent(color)
-        donateOverlay.applyAccent(color)
         numberPadOverlay.applyAccent(color)
 
         val d = resources.displayMetrics.density
@@ -975,7 +947,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             accentColor = accent
         )
         settingsOverlay.applyTheme(glass, percent, accent)
-        donateOverlay.applyTheme(glass, percent, accent)
         setupOverlay.applyTheme(glass, percent, accent)
         numberPadOverlay.applyTheme(glass, percent, accent)
         liveEventsOverlay.applyTheme(glass, accent, percent)
@@ -1238,10 +1209,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             true
         }
+        var pendingSearchRunnable: Runnable? = null
         val searchWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
                 if (!isSearchMode) return
                 val query = s?.toString()?.trim().orEmpty()
                 if (query.isEmpty()) {
@@ -1249,18 +1222,23 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     menuAdapter.submitList(emptyList())
                     return
                 }
-                val results = repository.filterChannels(
-                    channels = allChannels,
-                    filterMode = FilterMode.Search(query),
-                    excludedLanguages = settings.excludedLanguages,
-                    favourites = settings.favourites,
-                    recentNames = settings.recentlyViewed
-                )
-                searchPreviewResults = results
-                val searchItems = results.take(40).map { ch ->
-                    MenuItem("search_ch:${ch.normalizedName}", ch.name, iconForCategory(ch.category), "${ch.number}")
+                val task = Runnable {
+                    if (!isSearchMode) return@Runnable
+                    val results = repository.filterChannels(
+                        channels = allChannels,
+                        filterMode = FilterMode.Search(query),
+                        excludedLanguages = settings.excludedLanguages,
+                        favourites = settings.favourites,
+                        recentNames = settings.recentlyViewed
+                    )
+                    searchPreviewResults = results
+                    val searchItems = results.take(40).map { ch ->
+                        MenuItem("search_ch:${ch.normalizedName}", ch.name, iconForCategory(ch.category), "${ch.number}")
+                    }
+                    menuAdapter.submitList(searchItems)
                 }
-                menuAdapter.submitList(searchItems)
+                pendingSearchRunnable = task
+                mainHandler.postDelayed(task, 100L)
             }
         }
         searchEditText.addTextChangedListener(searchWatcher)
@@ -2202,7 +2180,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         if (next == UiState.LIVE_EVENTS) liveEventsOverlay.show() else liveEventsOverlay.hide()
         if (next == UiState.SETTINGS) settingsOverlay.show() else settingsOverlay.hide()
         if (next == UiState.THEME_SWITCHER) themeSwitcherOverlay.show() else themeSwitcherOverlay.hide()
-        if (next == UiState.DONATE) donateOverlay.show() else donateOverlay.hide()
         if (next == UiState.NUM_PAD) numberPadOverlay.show() else numberPadOverlay.hide()
         if (next == UiState.SETUP) setupOverlay.show() else setupOverlay.hide()
 
@@ -2304,7 +2281,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     trackPickerRecyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
                 }
             }
-            UiState.FULLSCREEN, UiState.LIVE_EVENTS, UiState.SETTINGS, UiState.THEME_SWITCHER, UiState.DONATE, UiState.NUM_PAD, UiState.SETUP -> Unit
+            UiState.FULLSCREEN, UiState.LIVE_EVENTS, UiState.SETTINGS, UiState.THEME_SWITCHER, UiState.NUM_PAD, UiState.SETUP -> Unit
         }
         updateVideoSurfaceAndBlur()
     }
@@ -2312,7 +2289,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private fun refreshPortraitOrOverlayVisibility() {
         val portrait = isPhonePortrait()
         val isModal = uiState == UiState.LIVE_EVENTS || uiState == UiState.SETTINGS || uiState == UiState.THEME_SWITCHER ||
-            uiState == UiState.DONATE || uiState == UiState.SETUP || uiState == UiState.NUM_PAD
+            uiState == UiState.SETUP || uiState == UiState.NUM_PAD
         if (uiState == UiState.LIVE_EVENTS) {
             liveEventsOverlay.syncOrientationLayout()
         }
@@ -2531,7 +2508,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             UiState.SETUP -> setupOverlay.handleBack()
             UiState.LIVE_EVENTS -> liveEventsOverlay.handleBack()
             UiState.THEME_SWITCHER -> themeSwitcherOverlay.handleBack()
-            UiState.DONATE -> donateOverlay.handleBack()
             UiState.NUM_PAD -> numberPadOverlay.handleBack()
             UiState.SETTINGS -> {
                 if (!settingsOverlay.handleBack()) setUiState(UiState.TV_GUIDE)
@@ -2837,7 +2813,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         bgExecutor.shutdownNow()
         recorder.release()
         liveEventsOverlay.release()
-        donateOverlay.release()
         playerManager.release()
         thumbLoader.shutdown()
     }

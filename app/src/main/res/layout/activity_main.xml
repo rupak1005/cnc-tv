@@ -894,12 +894,6 @@
         layout="@layout/overlay_settings"
         android:visibility="gone" />
 
-    <!-- Donate / Support CNCverse Overlay -->
-    <include
-        android:id="@+id/donateInclude"
-        layout="@layout/overlay_donate"
-        android:visibility="gone" />
-
     <!-- Custom Theme Switcher Studio Overlay -->
     <include
         android:id="@+id/themeSwitcherInclude"

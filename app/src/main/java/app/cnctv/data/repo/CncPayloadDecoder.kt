@@ -17,6 +17,31 @@ object CncPayloadDecoder {
         this['_'.code] = 63
     }
 
+    private val DRM_NESTED_KEYS = arrayOf("drm", "drmInfo", "drm_info")
+    private val REMOTE_LICENSE_KEYS = arrayOf("licenseUrl", "license_url", "license", "drmLicense", "drm_license", "licUrl", "lic_url")
+    private val DRM_MAP_KEYS = arrayOf("drmKeys", "drm_keys", "clearKeys", "clearkeys", "keys")
+    private val CLEAR_KEY_KEYS = arrayOf("clearKey", "clearkey")
+    private val KID_KEYS = arrayOf("keyid", "keyId", "key_id", "kid")
+    private val KEY_KEYS = arrayOf("key", "k")
+
+    private fun hasHeaderIgnoreCase(headers: Map<String, String>, key: String): Boolean {
+        if (headers.isEmpty()) return false
+        if (headers.containsKey(key)) return true
+        for (existing in headers.keys) {
+            if (existing.equals(key, ignoreCase = true)) return true
+        }
+        return false
+    }
+
+    private fun firstHeaderValueIgnoreCase(headers: Map<String, String>, key: String): String {
+        if (headers.isEmpty()) return ""
+        headers[key]?.let { return it }
+        for ((k, v) in headers) {
+            if (k.equals(key, ignoreCase = true)) return v
+        }
+        return ""
+    }
+
     /**
      * Decodes a `cnc:` payload and returns the provider name + first raw JSONObject (for live-event catalogs).
      */
@@ -49,16 +74,39 @@ object CncPayloadDecoder {
         if (provider.isEmpty() || jsonText.isEmpty()) return null
 
         return try {
-            val parsed = JSONTokener(jsonText).nextValue()
-            val specs = when (parsed) {
-                is JSONArray -> buildList(parsed.length()) {
-                    for (i in 0 until parsed.length()) {
-                        val obj = parsed.optJSONObject(i) ?: continue
-                        parseSpec(obj)?.let(::add)
+            val first = jsonText[0]
+            val specs = when (first) {
+                '[' -> {
+                    val arr = JSONArray(jsonText)
+                    val list = ArrayList<RawStreamSpec>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        parseSpec(obj)?.let(list::add)
+                    }
+                    list
+                }
+                '{' -> {
+                    val spec = parseSpec(JSONObject(jsonText))
+                    if (spec != null) listOf(spec) else emptyList()
+                }
+                else -> {
+                    val parsed = JSONTokener(jsonText).nextValue()
+                    when (parsed) {
+                        is JSONArray -> {
+                            val list = ArrayList<RawStreamSpec>(parsed.length())
+                            for (i in 0 until parsed.length()) {
+                                val obj = parsed.optJSONObject(i) ?: continue
+                                parseSpec(obj)?.let(list::add)
+                            }
+                            list
+                        }
+                        is JSONObject -> {
+                            val spec = parseSpec(parsed)
+                            if (spec != null) listOf(spec) else emptyList()
+                        }
+                        else -> emptyList()
                     }
                 }
-                is JSONObject -> listOfNotNull(parseSpec(parsed))
-                else -> emptyList()
             }
             if (specs.isEmpty()) null else Pair(provider, specs)
         } catch (_: Exception) {
@@ -75,7 +123,7 @@ object CncPayloadDecoder {
     private fun isValidStreamUrl(url: String): Boolean {
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return false
-        if (trimmed.startsWith("<") || trimmed.startsWith("{error", ignoreCase = true)) return false
+        if (trimmed[0] == '<' || trimmed.startsWith("{error", ignoreCase = true)) return false
         return trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true) ||
             trimmed.startsWith("rtsp://", ignoreCase = true) ||
@@ -90,43 +138,57 @@ object CncPayloadDecoder {
         val baseUrl = trimmed.substring(0, pipeIdx).trim()
         val headerPart = trimmed.substring(pipeIdx + 1).trim()
         val extra = LinkedHashMap<String, String>()
-        for (pair in headerPart.split('&')) {
-            val eqIdx = pair.indexOf('=')
-            if (eqIdx <= 0) continue
-            val k = pair.substring(0, eqIdx).trim()
-            val v = pair.substring(eqIdx + 1).trim()
-            if (k.isNotEmpty() && v.isNotEmpty()) extra[k] = v
+        var start = 0
+        val len = headerPart.length
+        while (start < len) {
+            val ampIdx = headerPart.indexOf('&', start)
+            val end = if (ampIdx < 0) len else ampIdx
+            val eqIdx = headerPart.indexOf('=', start)
+            if (eqIdx in (start + 1) until end) {
+                val k = headerPart.substring(start, eqIdx).trim()
+                val v = headerPart.substring(eqIdx + 1, end).trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) extra[k] = v
+            }
+            start = end + 1
         }
         return baseUrl to extra
     }
 
     private fun parseSpec(obj: JSONObject): RawStreamSpec? {
         val (rawUrl, urlPipeHeaders) = parseUrlAndHeaders(cleanOpt(obj, "url"))
-        val hasBridgeRef = cleanOpt(obj, "slug").isNotEmpty() ||
-            cleanOpt(obj, "eventId").isNotEmpty() ||
-            cleanOpt(obj, "channelId").isNotEmpty() ||
-            obj.optJSONArray("formats") != null
+        val hasBridgeRef = rawUrl.isEmpty() && (
+            cleanOpt(obj, "slug").isNotEmpty() ||
+                cleanOpt(obj, "eventId").isNotEmpty() ||
+                cleanOpt(obj, "channelId").isNotEmpty() ||
+                obj.optJSONArray("formats") != null
+            )
         val url = when {
             isValidStreamUrl(rawUrl) -> rawUrl
-            rawUrl.isEmpty() && hasBridgeRef -> ""
+            hasBridgeRef -> ""
             else -> return null
         }
         val headersObj = obj.optJSONObject("headers")
-        val headers = LinkedHashMap<String, String>()
+        var headers: LinkedHashMap<String, String>? = null
         if (headersObj != null && headersObj.length() > 0) {
+            val map = LinkedHashMap<String, String>(headersObj.length())
             val keys = headersObj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 val v = cleanOpt(headersObj, k)
-                if (v.isNotEmpty()) headers[k] = v
+                if (v.isNotEmpty()) map[k] = v
+            }
+            headers = map
+        }
+        if (urlPipeHeaders.isNotEmpty()) {
+            val map = headers ?: LinkedHashMap<String, String>(urlPipeHeaders.size).also { headers = it }
+            for ((k, v) in urlPipeHeaders) {
+                if (!hasHeaderIgnoreCase(map, k)) map[k] = v
             }
         }
-        urlPipeHeaders.forEach { (k, v) ->
-            if (headers.keys.none { it.equals(k, ignoreCase = true) }) headers[k] = v
-        }
         val referer = cleanOpt(obj, "referer").ifBlank { cleanOpt(obj, "Referer") }
-        if (referer.isNotEmpty() && headers.keys.none { it.equals("Referer", ignoreCase = true) }) {
-            headers["Referer"] = referer
+        if (referer.isNotEmpty()) {
+            val map = headers ?: LinkedHashMap<String, String>(2).also { headers = it }
+            if (!hasHeaderIgnoreCase(map, "Referer")) map["Referer"] = referer
         }
         val rawLicense = extractLicenseMaterial(obj)
         val (licenseUrl, licPipeHeaders) = if (rawLicense.startsWith("http", ignoreCase = true)) {
@@ -134,26 +196,32 @@ object CncPayloadDecoder {
         } else {
             rawLicense to emptyMap()
         }
-        licPipeHeaders.forEach { (k, v) ->
-            if (headers.keys.none { it.equals(k, ignoreCase = true) }) headers[k] = v
+        if (licPipeHeaders.isNotEmpty()) {
+            val map = headers ?: LinkedHashMap<String, String>(licPipeHeaders.size).also { headers = it }
+            for ((k, v) in licPipeHeaders) {
+                if (!hasHeaderIgnoreCase(map, k)) map[k] = v
+            }
         }
         // Pull headers from nested drm object if present
-        for (drmKey in listOf("drm", "drmInfo", "drm_info")) {
+        for (drmKey in DRM_NESTED_KEYS) {
             val drmHdrs = obj.optJSONObject(drmKey)?.optJSONObject("headers") ?: continue
+            if (drmHdrs.length() == 0) continue
+            val map = headers ?: LinkedHashMap<String, String>(drmHdrs.length()).also { headers = it }
             val keys = drmHdrs.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
                 val v = cleanOpt(drmHdrs, k)
-                if (v.isNotEmpty() && headers.keys.none { it.equals(k, ignoreCase = true) }) headers[k] = v
+                if (v.isNotEmpty() && !hasHeaderIgnoreCase(map, k)) map[k] = v
             }
         }
+        val finalHeaders: Map<String, String> = headers ?: emptyMap()
         val userAgent = cleanOpt(obj, "userAgent")
             .ifBlank { cleanOpt(obj, "user_agent") }
             .ifBlank { cleanOpt(obj, "ua") }
-            .ifBlank { headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value.orEmpty() }
+            .ifBlank { firstHeaderValueIgnoreCase(finalHeaders, "User-Agent") }
             .trim()
         val cookie = cleanOpt(obj, "cookie")
-            .ifBlank { headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value.orEmpty() }
+            .ifBlank { firstHeaderValueIgnoreCase(finalHeaders, "Cookie") }
             .trim()
         val title = cleanOpt(obj, "title").ifBlank { cleanOpt(obj, "name") }
         val poster = cleanOpt(obj, "poster").ifBlank { cleanOpt(obj, "logo") }
@@ -170,7 +238,7 @@ object CncPayloadDecoder {
             licenseUrl = licenseUrl,
             userAgent = userAgent,
             cookie = cookie,
-            headers = headers
+            headers = finalHeaders
         )
     }
 
@@ -187,7 +255,7 @@ object CncPayloadDecoder {
         if (direct.isNotEmpty()) return direct
 
         // Check nested DRM objects used by third-party manifests (drm, drmInfo, drm_info, behaviorHints.drm)
-        for (nestedKey in listOf("drm", "drmInfo", "drm_info")) {
+        for (nestedKey in DRM_NESTED_KEYS) {
             val nested = obj.optJSONObject(nestedKey) ?: continue
             val fromNested = extractLicenseFromSingleObject(nested)
             if (fromNested.isNotEmpty()) return fromNested
@@ -201,11 +269,12 @@ object CncPayloadDecoder {
     }
 
     private fun extractLicenseFromSingleObject(obj: JSONObject): String {
-        val remoteUrl = listOf("licenseUrl", "license_url", "license", "drmLicense", "drm_license", "licUrl", "lic_url")
-            .firstNotNullOfOrNull { k -> cleanOpt(obj, k).takeIf { it.isNotEmpty() } }
-        if (remoteUrl != null) return remoteUrl
+        for (k in REMOTE_LICENSE_KEYS) {
+            val v = cleanOpt(obj, k)
+            if (v.isNotEmpty()) return v
+        }
 
-        for (mapKey in listOf("drmKeys", "drm_keys", "clearKeys", "clearkeys", "keys")) {
+        for (mapKey in DRM_MAP_KEYS) {
             val mapObj = obj.optJSONObject(mapKey)
             if (mapObj != null && mapObj.length() > 0) {
                 return mapObj.toString()
@@ -216,7 +285,7 @@ object CncPayloadDecoder {
             }
         }
 
-        for (ckKey in listOf("clearKey", "clearkey")) {
+        for (ckKey in CLEAR_KEY_KEYS) {
             val ckObj = obj.optJSONObject(ckKey)
             if (ckObj != null && ckObj.length() > 0) {
                 return ckObj.toString()
@@ -225,10 +294,22 @@ object CncPayloadDecoder {
             if (ckStr.isNotEmpty()) return ckStr
         }
 
-        val kid = listOf("keyid", "keyId", "key_id", "kid")
-            .firstNotNullOfOrNull { k -> cleanOpt(obj, k).takeIf { it.isNotEmpty() } }
-        val key = listOf("key", "k")
-            .firstNotNullOfOrNull { k -> cleanOpt(obj, k).takeIf { it.isNotEmpty() } }
+        var kid: String? = null
+        for (k in KID_KEYS) {
+            val v = cleanOpt(obj, k)
+            if (v.isNotEmpty()) {
+                kid = v
+                break
+            }
+        }
+        var key: String? = null
+        for (k in KEY_KEYS) {
+            val v = cleanOpt(obj, k)
+            if (v.isNotEmpty()) {
+                key = v
+                break
+            }
+        }
         if (kid != null && key != null) {
             return "$kid:$key"
         }

@@ -60,7 +60,6 @@ class DefaultHttpStreamFetcher : HttpStreamFetcher {
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "cnc-tv/1.0 (AndroidTV)")
                 setRequestProperty("Accept-Encoding", "gzip")
-                setRequestProperty("Connection", "close")
             }
             val code = conn.responseCode
             if (code in 301..308 && code != 304 && redirects < MAX_REDIRECTS) {
@@ -119,35 +118,52 @@ class CatalogRepository(
     fun loadCachedCatalogs(): List<Channel> {
         if (!cacheFile.exists() || cacheFile.length() == 0L) return emptyList()
         return try {
-            val result = ArrayList<Channel>(512)
-            cacheFile.bufferedReader(Charsets.UTF_8, 32 * 1024).use { reader ->
-                val firstLine = reader.readLine()?.trim() ?: return emptyList()
-                if (firstLine.startsWith("[")) {
-                    // Legacy JSONArray cache fallback
-                    val rest = reader.readText()
-                    val arr = JSONArray(firstLine + rest)
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        deserializeChannel(obj)?.let(result::add)
-                    }
+            java.io.BufferedInputStream(cacheFile.inputStream(), 32 * 1024).use { bis ->
+                bis.mark(5)
+                val b0 = bis.read()
+                val b1 = bis.read()
+                val b2 = bis.read()
+                val b3 = bis.read()
+                val b4 = bis.read()
+                if (b0 == 'C'.code && b1 == 'N'.code && b2 == 'C'.code && b3 == 'T'.code && b4 == BINARY_CACHE_VERSION) {
+                    readBinaryCatalog(java.io.DataInputStream(bis))
                 } else {
-                    if (firstLine.isNotEmpty()) {
-                        deserializeChannel(JSONObject(firstLine))?.let(result::add)
-                    }
-                    var line = reader.readLine()
-                    while (line != null) {
-                        val trimmed = line.trim()
-                        if (trimmed.isNotEmpty()) {
-                            deserializeChannel(JSONObject(trimmed))?.let(result::add)
-                        }
-                        line = reader.readLine()
-                    }
+                    bis.reset()
+                    readJsonCatalog(bis)
                 }
             }
-            result
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun readJsonCatalog(stream: InputStream): List<Channel> {
+        val result = ArrayList<Channel>(512)
+        stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val firstLine = reader.readLine()?.trim() ?: return emptyList()
+            if (firstLine.startsWith("[")) {
+                // Legacy JSONArray cache fallback
+                val rest = reader.readText()
+                val arr = JSONArray(firstLine + rest)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    deserializeChannel(obj)?.let(result::add)
+                }
+            } else {
+                if (firstLine.isNotEmpty()) {
+                    deserializeChannel(JSONObject(firstLine))?.let(result::add)
+                }
+                var line = reader.readLine()
+                while (line != null) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        deserializeChannel(JSONObject(trimmed))?.let(result::add)
+                    }
+                    line = reader.readLine()
+                }
+            }
+        }
+        return result
     }
 
     fun refreshFromManifests(
@@ -184,19 +200,50 @@ class CatalogRepository(
                     val manifestJson = JSONObject(manifestText)
                     val catalogsArr = manifestJson.optJSONArray("catalogs") ?: continue
 
+                    val tvCatalogIds = ArrayList<String>(catalogsArr.length())
                     for (i in 0 until catalogsArr.length()) {
                         val catObj = catalogsArr.optJSONObject(i) ?: continue
                         if (catObj.optString("type", "") != "tv") continue
                         val catalogId = catObj.optString("id", "").trim()
-                        if (catalogId.isEmpty()) continue
+                        if (catalogId.isNotEmpty()) tvCatalogIds.add(catalogId)
+                    }
 
-                        val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
-                        fetcher.openStream(catalogUrl).use { stream ->
-                            BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 64 * 1024).use { reader ->
-                                streamMetasArray(reader) { metaObj ->
+                    if (tvCatalogIds.size <= 1) {
+                        for (catalogId in tvCatalogIds) {
+                            val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
+                            fetcher.openStream(catalogUrl).use { stream ->
+                                BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 64 * 1024).use { reader ->
+                                    streamMetasArray(reader) { metaObj ->
+                                        ingestMeta(metaObj, addonBase, mergedMap)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val catPool = Executors.newFixedThreadPool(tvCatalogIds.size.coerceAtMost(4))
+                        try {
+                            val futures = tvCatalogIds.map { catalogId ->
+                                catPool.submit(Callable<List<JSONObject>> {
+                                    val catalogUrl = "$addonBase/catalog/tv/$catalogId.json"
+                                    val items = ArrayList<JSONObject>(512)
+                                    fetcher.openStream(catalogUrl).use { stream ->
+                                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 64 * 1024).use { reader ->
+                                            streamMetasArray(reader) { metaObj ->
+                                                items.add(metaObj)
+                                            }
+                                        }
+                                    }
+                                    items
+                                })
+                            }
+                            for (future in futures) {
+                                val items = future.get()
+                                for (metaObj in items) {
                                     ingestMeta(metaObj, addonBase, mergedMap)
                                 }
                             }
+                        } finally {
+                            catPool.shutdownNow()
                         }
                     }
                     succeededCount++
@@ -596,10 +643,25 @@ class CatalogRepository(
                 it.normalizedName in favourites && hasVisibleLanguage(it, excludedLanguages)
             }
             FilterMode.RecentlyViewed -> {
-                val byKey = channels.associateBy { it.normalizedName }
-                recentNames.mapNotNull { key ->
-                    val ch = byKey[key]
-                    if (ch != null && hasVisibleLanguage(ch, excludedLanguages)) ch else null
+                if (recentNames.isEmpty()) emptyList()
+                else if (recentNames.size <= 64 && channels.size > 256) {
+                    val found = HashMap<String, Channel>(recentNames.size * 2)
+                    val needed = HashSet<String>(recentNames)
+                    for (ch in channels) {
+                        if (ch.normalizedName in needed && ch.normalizedName !in found) {
+                            if (hasVisibleLanguage(ch, excludedLanguages)) {
+                                found[ch.normalizedName] = ch
+                            }
+                            if (found.size == needed.size) break
+                        }
+                    }
+                    recentNames.mapNotNull { found[it] }
+                } else {
+                    val byKey = channels.associateBy { it.normalizedName }
+                    recentNames.mapNotNull { key ->
+                        val ch = byKey[key]
+                        if (ch != null && hasVisibleLanguage(ch, excludedLanguages)) ch else null
+                    }
                 }
             }
             is FilterMode.Category -> {
@@ -614,10 +676,10 @@ class CatalogRepository(
                 }
             }
             is FilterMode.Search -> {
-                val q = filterMode.query.trim().lowercase()
+                val q = filterMode.query.trim()
                 if (q.isEmpty()) emptyList()
                 else channels.filter {
-                    it.name.lowercase().contains(q) && hasVisibleLanguage(it, excludedLanguages)
+                    it.name.contains(q, ignoreCase = true) && hasVisibleLanguage(it, excludedLanguages)
                 }
             }
         }
@@ -629,16 +691,192 @@ class CatalogRepository(
     private fun saveCacheAtomically(channels: List<Channel>) {
         cacheFile.parentFile?.mkdirs()
         val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-        tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
-            for (ch in channels) {
-                writer.write(serializeChannel(ch).toString())
-                writer.newLine()
-            }
+        java.io.DataOutputStream(java.io.BufferedOutputStream(tmp.outputStream(), 32 * 1024)).use { out ->
+            writeBinaryCatalog(out, channels)
         }
         if (!tmp.renameTo(cacheFile)) {
             tmp.copyTo(cacheFile, overwrite = true)
             tmp.delete()
         }
+    }
+
+    private fun writeBinaryCatalog(out: java.io.DataOutputStream, channels: List<Channel>) {
+        val pool = LinkedHashMap<String, Int>(64)
+        val poolList = ArrayList<String>(64)
+        fun intern(s: String): Int {
+            pool[s]?.let { return it }
+            val idx = poolList.size
+            poolList.add(s)
+            pool[s] = idx
+            return idx
+        }
+        for (ch in channels) {
+            intern(ch.category)
+            for (l in ch.languages) intern(l)
+            for (s in ch.sources) {
+                intern(s.addonBase)
+                intern(s.provider)
+                for (sp in s.streams) {
+                    intern(sp.nation)
+                }
+            }
+        }
+
+        out.writeByte('C'.code)
+        out.writeByte('N'.code)
+        out.writeByte('C'.code)
+        out.writeByte('T'.code)
+        out.writeByte(BINARY_CACHE_VERSION)
+
+        out.writeInt(poolList.size)
+        for (s in poolList) writeLenUtf8(out, s)
+
+        out.writeInt(channels.size)
+        for (ch in channels) {
+            out.writeInt(ch.number)
+            out.writeBoolean(ch.isHd)
+            writeLenUtf8(out, ch.name)
+            writeLenUtf8(out, ch.normalizedName)
+            writeLenUtf8(out, ch.poster)
+            out.writeInt(pool[ch.category] ?: 0)
+            out.writeInt(ch.languages.size)
+            for (l in ch.languages) out.writeInt(pool[l] ?: 0)
+            out.writeInt(ch.sources.size)
+            for (s in ch.sources) {
+                out.writeInt(pool[s.addonBase] ?: 0)
+                out.writeInt(pool[s.provider] ?: 0)
+                writeLenUtf8(out, s.rawCncId)
+                out.writeInt(s.streams.size)
+                for (sp in s.streams) {
+                    writeLenUtf8(out, sp.url)
+                    writeLenUtf8(out, sp.title)
+                    writeLenUtf8(out, sp.poster)
+                    out.writeInt(pool[sp.nation] ?: 0)
+                    writeLenUtf8(out, sp.licenseUrl)
+                    writeLenUtf8(out, sp.userAgent)
+                    writeLenUtf8(out, sp.cookie)
+                    out.writeInt(sp.headers.size)
+                    for ((k, v) in sp.headers) {
+                        writeLenUtf8(out, k)
+                        writeLenUtf8(out, v)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun readBinaryCatalog(input: java.io.DataInputStream): List<Channel> {
+        val poolSize = input.readInt()
+        if (poolSize < 0 || poolSize > MAX_BINARY_POOL_SIZE) return emptyList()
+        val buf = ByteArray(1024)
+        var workBuf = buf
+        fun readStr(): String {
+            val len = input.readInt()
+            if (len <= 0) return ""
+            if (len > MAX_BINARY_STR_BYTES) throw IllegalStateException("Corrupt cache string length: $len")
+            if (len > workBuf.size) {
+                workBuf = ByteArray(maxOf(len, workBuf.size * 2))
+            }
+            input.readFully(workBuf, 0, len)
+            return String(workBuf, 0, len, Charsets.UTF_8)
+        }
+        val pool = Array(poolSize) { readStr() }
+        val chCount = input.readInt()
+        if (chCount < 0 || chCount > MAX_BINARY_CHANNELS) return emptyList()
+        val result = ArrayList<Channel>(chCount)
+        for (i in 0 until chCount) {
+            val number = input.readInt()
+            val isHd = input.readBoolean()
+            val name = readStr()
+            val normalizedName = readStr()
+            val poster = readStr()
+            val category = pool[input.readInt()]
+            val langCount = input.readInt()
+            val languages = if (langCount == 0) {
+                OTHERS_LIST
+            } else if (langCount == 1) {
+                listOf(pool[input.readInt()])
+            } else {
+                val list = ArrayList<String>(langCount)
+                for (l in 0 until langCount) list.add(pool[input.readInt()])
+                list
+            }
+            val srcCount = input.readInt()
+            val sources = ArrayList<StreamSource>(srcCount)
+            for (s in 0 until srcCount) {
+                val addonBase = pool[input.readInt()]
+                val provider = pool[input.readInt()]
+                val rawCncId = readStr()
+                val streamCount = input.readInt()
+                val streams = ArrayList<RawStreamSpec>(streamCount)
+                for (sp in 0 until streamCount) {
+                    val url = readStr()
+                    val title = readStr()
+                    val spPoster = readStr()
+                    val nation = pool[input.readInt()]
+                    val licenseUrl = readStr()
+                    val userAgent = readStr()
+                    val cookie = readStr()
+                    val headerCount = input.readInt()
+                    val headers = if (headerCount == 0) {
+                        emptyMap()
+                    } else {
+                        val map = LinkedHashMap<String, String>(headerCount)
+                        for (h in 0 until headerCount) {
+                            val k = readStr()
+                            val v = readStr()
+                            map[k] = v
+                        }
+                        map
+                    }
+                    streams.add(
+                        RawStreamSpec(
+                            url = url,
+                            title = title,
+                            poster = spPoster,
+                            nation = nation,
+                            licenseUrl = licenseUrl,
+                            userAgent = userAgent,
+                            cookie = cookie,
+                            headers = headers
+                        )
+                    )
+                }
+                sources.add(
+                    StreamSource(
+                        addonBase = addonBase,
+                        rawCncId = rawCncId,
+                        provider = provider,
+                        streams = streams
+                    )
+                )
+            }
+            if (sources.isNotEmpty() && name.isNotEmpty() && normalizedName.isNotEmpty()) {
+                result.add(
+                    Channel(
+                        number = number,
+                        name = name,
+                        normalizedName = normalizedName,
+                        category = category,
+                        languages = languages,
+                        isHd = isHd,
+                        poster = poster,
+                        sources = sources
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private fun writeLenUtf8(out: java.io.DataOutputStream, s: String) {
+        if (s.isEmpty()) {
+            out.writeInt(0)
+            return
+        }
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        out.writeInt(bytes.size)
+        out.write(bytes)
     }
 
     private fun serializeChannel(ch: Channel): JSONObject = JSONObject().apply {
@@ -744,6 +982,11 @@ class CatalogRepository(
 
     companion object {
         const val MAX_CHANNEL_NUMBER = 999_999
+        private const val BINARY_CACHE_VERSION = 1
+        private const val MAX_BINARY_POOL_SIZE = 100_000
+        private const val MAX_BINARY_CHANNELS = 500_000
+        private const val MAX_BINARY_STR_BYTES = 1024 * 1024
+        private val OTHERS_LIST = listOf("Others")
 
         /**
          * Preserves provider/Jio channel ordering while assigning contiguous numbers
@@ -833,6 +1076,10 @@ class CatalogRepository(
                 lower.contains("/fallback/index.m3u8")
         }
 
+        private val PIPE_PREFIX_REGEX = Regex("^[A-Za-z0-9\\- ]+\\|\\s*")
+        private val LIVE_EVENT_LABELS = setOf("live events", "live event", "highlights")
+        private val CANONICAL_CATEGORIES = (PREFERRED_CATEGORY_ORDER + "Others").toHashSet()
+
         /**
          * Collapses every raw catalog category (including semicolon-delimited tags like
          * `Animation;Classic;Entertainment`, pipe-prefixed regional tags like `AR-SP| ARABE-SPORTS`,
@@ -841,17 +1088,28 @@ class CatalogRepository(
         fun normalizeCategory(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return "Others"
-            CATEGORY_ALIASES[trimmed.lowercase()]?.let { return it }
+            if (trimmed in CANONICAL_CATEGORIES) return trimmed
+            val trimmedLower = trimmed.lowercase()
+            CATEGORY_ALIASES[trimmedLower]?.let { return it }
 
-            val cleaned = trimmed
-                .replace(Regex("^[A-Za-z0-9\\- ]+\\|\\s*"), "")
-                .trim()
-            val lower = cleaned.lowercase()
-            if (lower in setOf("live events", "live event", "highlights")) return "Live Events"
+            val cleaned = if (trimmed.indexOf('|') >= 0) {
+                trimmed.replace(PIPE_PREFIX_REGEX, "").trim()
+            } else {
+                trimmed
+            }
+            val lower = if (cleaned === trimmed) trimmedLower else cleaned.lowercase()
+            if (lower in LIVE_EVENT_LABELS) return "Live Events"
 
-            // If semicolon-separated (e.g. "Animation;Classic;Entertainment"), inspect all tags by priority
-            val tokens = lower.split(';', '/', ',').map { it.trim() }.filter { it.isNotEmpty() }
-            val hay = if (tokens.isNotEmpty()) tokens.joinToString(" ") else lower
+            val hay = if (lower.indexOf(';') >= 0 || lower.indexOf('/') >= 0 || lower.indexOf(',') >= 0) {
+                val sb = StringBuilder(lower.length)
+                for (i in lower.indices) {
+                    val c = lower[i]
+                    sb.append(if (c == ';' || c == '/' || c == ',') ' ' else c)
+                }
+                sb.toString()
+            } else {
+                lower
+            }
 
             return when {
                 hay.contains("live event") -> "Live Events"
@@ -890,6 +1148,7 @@ class CatalogRepository(
          * catalog file into memory as a single String/DOM tree.
          */
         internal fun streamMetasArray(reader: Reader, onMeta: (JSONObject) -> Unit) {
+            val buf = CharArray(16 * 1024)
             val sb = StringBuilder(2048)
             val keyBuf = StringBuilder(32)
             var foundMetasArray = false
@@ -901,100 +1160,120 @@ class CatalogRepository(
             var sawMetasKey = false
             var expectMetasArray = false
 
-            var cInt = reader.read()
-            while (cInt != -1) {
-                val c = cInt.toChar()
-                if (!foundMetasArray) {
-                    if (inString) {
-                        if (escaped) {
-                            escaped = false
-                        } else if (c == '\\') {
-                            escaped = true
-                        } else if (c == '"') {
-                            inString = false
-                            readingKey = false
-                            sawMetasKey = (keyBuf.toString() == "metas")
-                            expectMetasArray = false
-                        } else if (readingKey) {
-                            keyBuf.append(c)
-                        }
-                    } else {
-                        when {
-                            c == '"' -> {
-                                inString = true
-                                keyBuf.setLength(0)
-                                readingKey = true
-                                sawMetasKey = false
+            while (true) {
+                val read = reader.read(buf)
+                if (read <= 0) break
+                var i = 0
+                while (i < read) {
+                    if (!foundMetasArray) {
+                        val c = buf[i++]
+                        if (inString) {
+                            if (escaped) {
+                                escaped = false
+                            } else if (c == '\\') {
+                                escaped = true
+                            } else if (c == '"') {
+                                inString = false
+                                readingKey = false
+                                sawMetasKey = keyBuf.length == 5 &&
+                                    keyBuf[0] == 'm' && keyBuf[1] == 'e' && keyBuf[2] == 't' &&
+                                    keyBuf[3] == 'a' && keyBuf[4] == 's'
                                 expectMetasArray = false
+                            } else if (readingKey && keyBuf.length < 16) {
+                                keyBuf.append(c)
                             }
-                            c == ':' && sawMetasKey -> {
-                                expectMetasArray = true
-                                sawMetasKey = false
-                            }
-                            c == '[' && expectMetasArray -> {
-                                foundMetasArray = true
-                                arrayDepth = 1
-                            }
-                            !c.isWhitespace() -> {
-                                sawMetasKey = false
-                                expectMetasArray = false
+                        } else {
+                            when {
+                                c == '"' -> {
+                                    inString = true
+                                    keyBuf.setLength(0)
+                                    readingKey = true
+                                    sawMetasKey = false
+                                    expectMetasArray = false
+                                }
+                                c == ':' && sawMetasKey -> {
+                                    expectMetasArray = true
+                                    sawMetasKey = false
+                                }
+                                c == '[' && expectMetasArray -> {
+                                    foundMetasArray = true
+                                    arrayDepth = 1
+                                }
+                                !c.isWhitespace() -> {
+                                    sawMetasKey = false
+                                    expectMetasArray = false
+                                }
                             }
                         }
+                        continue
                     }
-                    cInt = reader.read()
-                    continue
-                }
 
-                // Inside "metas": [ ... ]
-                if (objDepth > 0) {
-                    sb.append(c)
-                    if (inString) {
-                        if (escaped) {
-                            escaped = false
-                        } else if (c == '\\') {
-                            escaped = true
-                        } else if (c == '"') {
-                            inString = false
+                    // Inside "metas": [ ... ]
+                    if (objDepth > 0) {
+                        val spanStart = i
+                        if (inString) {
+                            while (i < read) {
+                                val c = buf[i++]
+                                if (escaped) {
+                                    escaped = false
+                                } else if (c == '\\') {
+                                    escaped = true
+                                } else if (c == '"') {
+                                    inString = false
+                                    break
+                                }
+                            }
+                            sb.append(buf, spanStart, i - spanStart)
+                        } else {
+                            while (i < read) {
+                                val c = buf[i++]
+                                if (c == '"') {
+                                    inString = true
+                                    sb.append(buf, spanStart, i - spanStart)
+                                    break
+                                } else if (c == '{') {
+                                    objDepth++
+                                } else if (c == '}') {
+                                    objDepth--
+                                    if (objDepth == 0) {
+                                        sb.append(buf, spanStart, i - spanStart)
+                                        try {
+                                            onMeta(JSONObject(sb.toString()))
+                                        } catch (_: Exception) {
+                                            // Skip malformed individual entry
+                                        }
+                                        sb.setLength(0)
+                                        break
+                                    }
+                                }
+                                if (i == read) {
+                                    sb.append(buf, spanStart, i - spanStart)
+                                }
+                            }
                         }
                     } else {
-                        when (c) {
-                            '"' -> inString = true
-                            '{' -> objDepth++
-                            '}' -> {
-                                objDepth--
-                                if (objDepth == 0) {
-                                    try {
-                                        onMeta(JSONObject(sb.toString()))
-                                    } catch (_: Exception) {
-                                        // Skip malformed individual entry
-                                    }
+                        val c = buf[i++]
+                        if (inString) {
+                            if (escaped) escaped = false
+                            else if (c == '\\') escaped = true
+                            else if (c == '"') inString = false
+                        } else {
+                            when (c) {
+                                '"' -> inString = true
+                                '{' -> {
+                                    objDepth = 1
                                     sb.setLength(0)
+                                    sb.append('{')
+                                }
+                                '[' -> arrayDepth++
+                                ']' -> {
+                                    arrayDepth--
+                                    if (arrayDepth <= 0) return
                                 }
                             }
                         }
                     }
-                } else {
-                    if (inString) {
-                        if (escaped) escaped = false
-                        else if (c == '\\') escaped = true
-                        else if (c == '"') inString = false
-                    } else {
-                        when (c) {
-                            '"' -> inString = true
-                            '{' -> {
-                                objDepth = 1
-                                sb.setLength(0)
-                                sb.append('{')
-                            }
-                            '[' -> arrayDepth++
-                            ']' -> {
-                                arrayDepth--
-                                if (arrayDepth <= 0) return
-                            }
-                        }
-                    }
                 }
-                cInt = reader.read()
             }
         }
     }

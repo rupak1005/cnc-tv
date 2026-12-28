@@ -44,20 +44,24 @@ class CustomPlaylistRepository(
             }
         }
 
-        val pool = Executors.newFixedThreadPool(tasks.size.coerceAtMost(6))
+        val pool = app.cnctv.data.repo.SharedNetworkPool.ioExecutor
         val out = ArrayList<ParsedM3uChannel>(1024)
+        val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        val futures = tasks.map { pool.submit(it) }
         try {
-            val futures = pool.invokeAll(tasks, timeoutSeconds, TimeUnit.SECONDS)
             for (f in futures) {
-                if (f.isCancelled) continue
+                val remainingNanos = deadlineNanos - System.nanoTime()
+                if (remainingNanos <= 0L) {
+                    f.cancel(true)
+                    continue
+                }
                 try {
-                    out.addAll(f.get())
+                    out.addAll(f.get(remainingNanos, TimeUnit.NANOSECONDS))
                 } catch (_: Throwable) {
+                    f.cancel(true)
                 }
             }
         } catch (_: Throwable) {
-        } finally {
-            pool.shutdownNow()
         }
         return out
     }

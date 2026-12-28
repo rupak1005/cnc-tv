@@ -49,7 +49,6 @@ class SettingsOverlay(
     private val onSequentialNumbersChanged: (Boolean) -> Unit = {},
     private val onFailoverChanged: (Boolean) -> Unit = {},
     private val onToggleChameleon: () -> Unit,
-    private val onOpenDonate: () -> Unit,
     private val onOpenThemeSwitcher: () -> Unit = {},
     private val onToast: (String) -> Unit = {},
     private val onClearCache: () -> Unit,
@@ -252,10 +251,10 @@ class SettingsOverlay(
                         "Control video quality, stream format priority, audio, and buffering."
                     ),
                     SimplePillItem(
-                        "open_donate",
-                        "Donate / Support CNCverse",
-                        "",
-                        "Support the CNCverse project to help cover server infrastructure costs and keep the service reliable."
+                        "app_version",
+                        "Version",
+                        "v${currentVersionName()}",
+                        "Installed app version: v${currentVersionName()} (${currentVersionCode()})."
                     )
                 )
             }
@@ -869,10 +868,7 @@ class SettingsOverlay(
                 onPlaybackSettingsChanged()
                 navigateTo(Page.PLAYBACK)
             }
-            item.id == "open_donate" -> {
-                hide()
-                onOpenDonate()
-            }
+            item.id == "app_version" -> Unit
             item.id == "toggle_main_manifest" -> {
                 settings.mainManifestEnabled = !settings.mainManifestEnabled
                 renderPage(Page.MANIFEST, resetFocus = false)
@@ -1324,7 +1320,7 @@ class SettingsOverlay(
                     }
                     is app.cnctv.data.playlist.CustomPlaylistValidation.Valid -> {
                         val savedEntry = validation.entry
-                        if (isEdit && editingIndex != null && editingIndex in latestList.indices) {
+                        if (editingIndex != null && editingIndex in latestList.indices) {
                             latestList[editingIndex] = savedEntry
                             settings.customPlaylists = latestList
                             renderPage(Page.CUSTOM_PLAYLIST_DETAIL, resetFocus = false)
@@ -1426,6 +1422,20 @@ class SettingsOverlay(
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun currentVersionName(): String = try {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "2.3.0"
+    } catch (_: Exception) {
+        "2.3.0"
+    }
+
+    private fun currentVersionCode(): Long = try {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+        else @Suppress("DEPRECATION") info.versionCode.toLong()
+    } catch (_: Exception) {
+        5L
     }
 
     companion object {

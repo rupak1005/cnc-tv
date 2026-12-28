@@ -2,6 +2,16 @@
 
 A lightweight, D-pad-first live television client for **Android TV** and **Android Phones**, powered by **AndroidX Media3 (ExoPlayer)**.
 
+- **Current Version:** `v2.3.0` (`versionCode 5`)
+
+---
+
+## What's New in v2.3.0
+
+- Removed the **Donate / Support CNCverse** screen and Settings menu entry.
+- Removed the unused **ZXing** QR code dependency for a lighter APK.
+- Added a **Version** display row under **Settings**.
+
 ---
 
 ## Features

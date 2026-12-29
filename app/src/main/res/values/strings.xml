@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">cnc tv</string>
     <string name="chameleon_app_name">Live TV</string>
+    <string name="search_hint">Search channels…</string>
+    <string name="search_settings_desc">Search live TV channels</string>
+    <string name="voice_search_prompt">Speak channel name or command</string>
 </resources>

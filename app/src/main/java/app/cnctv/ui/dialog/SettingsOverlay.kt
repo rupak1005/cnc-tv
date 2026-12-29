@@ -1425,9 +1425,9 @@ class SettingsOverlay(
     }
 
     private fun currentVersionName(): String = try {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "2.3.0"
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "2.4.0"
     } catch (_: Exception) {
-        "2.3.0"
+        "2.4.0"
     }
 
     private fun currentVersionCode(): Long = try {
@@ -1435,7 +1435,7 @@ class SettingsOverlay(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
         else @Suppress("DEPRECATION") info.versionCode.toLong()
     } catch (_: Exception) {
-        5L
+        6L
     }
 
     companion object {

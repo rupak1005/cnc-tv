@@ -280,6 +280,18 @@
                 android:textColor="#FFFFFF"
                 android:textColorHint="#80FFFFFF"
                 android:textSize="14sp" />
+
+            <ImageView
+                android:id="@+id/btnPortraitVoiceSearch"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_banner_pill"
+                android:clickable="true"
+                android:contentDescription="Voice Search"
+                android:focusable="true"
+                android:padding="10dp"
+                android:src="@drawable/ic_mic" />
         </LinearLayout>
 
         <!-- Compact Top Live Events Horizontal Poster Carousel (shown only when active manifest supports live events) -->

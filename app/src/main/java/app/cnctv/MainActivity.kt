@@ -3,6 +3,7 @@ package app.cnctv
 import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.app.SearchManager
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
@@ -21,8 +22,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Rational
@@ -66,6 +70,8 @@ import app.cnctv.player.TvPlayerManager
 import app.cnctv.player.VideoQualityOption
 import app.cnctv.ui.AccentStyler
 import app.cnctv.ui.ChannelZapNavigator
+import app.cnctv.ui.ParsedVoiceCommand
+import app.cnctv.ui.VoiceCommandParser
 import app.cnctv.ui.adapter.ChannelAdapter
 import app.cnctv.ui.adapter.LiveEventAdapter
 import app.cnctv.ui.adapter.MenuAdapter
@@ -142,6 +148,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private lateinit var portraitHeaderTitle: TextView
     private lateinit var portraitSearchContainer: View
     private lateinit var portraitSearchEditText: EditText
+    private lateinit var btnPortraitVoiceSearch: ImageView
     private lateinit var portraitTopEventsContainer: View
     private lateinit var portraitTopEventsSeeAll: View
     private lateinit var portraitTopEventsRecycler: RecyclerView
@@ -261,6 +268,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var lastKnownOrientation: Int = Configuration.ORIENTATION_UNDEFINED
     private var pendingUnlockTargetOrientation: Int? = null
     private var orientationUnlockListener: OrientationEventListener? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isVoiceListening: Boolean = false
+    private var pendingVoiceSearchAfterPermission: Boolean = false
+    private var pendingSearchRunnable: Runnable? = null
+    private data class PendingVoiceCommand(val rawQuery: String, val forcePlay: Boolean)
+    private var pendingVoiceCommand: PendingVoiceCommand? = null
 
     private fun isSystemAutoRotateEnabled(): Boolean = try {
         Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
@@ -392,7 +405,14 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         setUiState(if (settings.hasCompletedSetup) UiState.TV_GUIDE else UiState.SETUP)
         applyResponsiveLayout()
         updateVideoSurfaceAndBlur()
+        handleVoiceOrSearchIntent(intent)
         loadCatalogsOnStartup()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleVoiceOrSearchIntent(intent)
     }
 
     override fun onStart() {
@@ -440,6 +460,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onStop() {
         super.onStop()
+        cancelInAppSpeechRecognizer()
         orientationUnlockListener?.disable()
         mainHandler.removeCallbacks(clockTickRunnable)
         mainHandler.removeCallbacks(hideBannerRunnable)
@@ -491,6 +512,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         portraitHeaderTitle = findViewById(R.id.portraitHeaderTitle)
         portraitSearchContainer = findViewById(R.id.portraitSearchContainer)
         portraitSearchEditText = findViewById(R.id.portraitSearchEditText)
+        btnPortraitVoiceSearch = findViewById(R.id.btnPortraitVoiceSearch)
         portraitTopEventsContainer = findViewById(R.id.portraitTopEventsContainer)
         portraitTopEventsSeeAll = findViewById(R.id.portraitTopEventsSeeAll)
         portraitTopEventsRecycler = findViewById(R.id.portraitTopEventsRecycler)
@@ -985,6 +1007,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         updateFilterChipSelection()
         btnVoiceSearch.background = AccentStyler.pillBackground(color, 21f * d, normalBg, liquidGlass = glass)
         btnVoiceSearch.imageTintList = iconTint
+        btnPortraitVoiceSearch.background = AccentStyler.pillBackground(color, 21f * d, normalBg, liquidGlass = glass)
+        btnPortraitVoiceSearch.imageTintList = iconTint
         setupOverlay.applyAccent(color)
         liveEventsOverlay.applyTheme(glass, color)
         updateBannerLabels()
@@ -1262,6 +1286,15 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_AUDIO_PERM && pendingVoiceSearchAfterPermission) {
+            pendingVoiceSearchAfterPermission = false
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                startInAppSpeechRecognizer()
+            } else {
+                focusSearchWithKeyboardFallback("Allow microphone access or use your remote/keyboard mic")
+            }
+            return
+        }
         if (requestCode == REQ_STORAGE_PERM && pendingRecordAfterPermission) {
             pendingRecordAfterPermission = false
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
@@ -1285,6 +1318,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun setupSearchInput() {
         btnVoiceSearch.setOnClickListener { launchVoiceSearch() }
+        btnPortraitVoiceSearch.setOnClickListener { launchVoiceSearch() }
         searchEditText.setOnEditorActionListener { _, _, _ ->
             val q = searchEditText.text?.toString()?.trim().orEmpty()
             hideSoftKeyboard()
@@ -1294,7 +1328,6 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             true
         }
-        var pendingSearchRunnable: Runnable? = null
         val searchWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1309,18 +1342,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
                 val task = Runnable {
                     if (!isSearchMode) return@Runnable
-                    val results = repository.filterChannels(
-                        channels = allChannels,
-                        filterMode = FilterMode.Search(query),
-                        excludedLanguages = settings.excludedLanguages,
-                        favourites = settings.favourites,
-                        recentNames = settings.recentlyViewed
-                    )
-                    searchPreviewResults = results
-                    val searchItems = results.take(40).map { ch ->
-                        MenuItem("search_ch:${ch.normalizedName}", ch.name, iconForCategory(ch.category), "${ch.number}")
-                    }
-                    menuAdapter.submitList(searchItems)
+                    applyInstantSearchPreview(query, focusFirstResult = false)
                 }
                 pendingSearchRunnable = task
                 mainHandler.postDelayed(task, 100L)
@@ -1339,24 +1361,303 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
     }
 
-    private fun launchVoiceSearch() {
-        if (!isSearchMode) {
+    private fun activeSearchEditText(): EditText =
+        if (isPhonePortrait()) portraitSearchEditText else searchEditText
+
+    private fun openSearchUi(clearList: Boolean = false) {
+        if (uiState != UiState.TV_GUIDE) {
             setUiState(UiState.TV_GUIDE)
-            isSearchMode = true
-            mainHandler.removeCallbacks(hideTvGuideRunnable)
+        }
+        isSearchMode = true
+        mainHandler.removeCallbacks(hideTvGuideRunnable)
+        if (isPhonePortrait()) {
+            leftMenuContainer.visibility = View.GONE
+            searchBarContainer.visibility = View.GONE
+            portraitBrowserContainer.visibility = View.VISIBLE
+            portraitSearchContainer.visibility = View.VISIBLE
+            portraitTopEventsContainer.visibility = View.GONE
+        } else {
+            portraitBrowserContainer.visibility = View.GONE
+            portraitSearchContainer.visibility = View.GONE
+            leftMenuContainer.visibility = View.VISIBLE
             searchBarContainer.visibility = View.VISIBLE
+        }
+        if (clearList) {
+            searchPreviewResults = emptyList()
             menuAdapter.submitList(emptyList())
         }
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    }
+
+    private fun applyInstantSearchPreview(query: String, focusFirstResult: Boolean) {
+        val results = repository.filterChannels(
+            channels = allChannels,
+            filterMode = FilterMode.Search(query),
+            excludedLanguages = settings.excludedLanguages,
+            favourites = settings.favourites,
+            recentNames = settings.recentlyViewed
+        )
+        searchPreviewResults = results
+        val searchItems = results.take(40).map { ch ->
+            MenuItem("search_ch:${ch.normalizedName}", ch.name, iconForCategory(ch.category), "${ch.number}")
+        }
+        menuAdapter.submitList(searchItems)
+        if (focusFirstResult && searchItems.isNotEmpty()) {
+            val rv = if (isPhonePortrait()) portraitRecyclerView else menuRecyclerView
+            rv.post {
+                if (isSearchMode) {
+                    rv.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+                }
+            }
+        }
+    }
+
+    private fun buildVoiceRecognitionIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak channel name")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.voice_search_prompt))
         }
+
+    private fun launchVoiceSearch() {
+        openSearchUi(clearList = false)
+        cancelInAppSpeechRecognizer()
+        hideSoftKeyboard()
+
+        val intent = buildVoiceRecognitionIntent()
+        val hasSystemRecognizerActivity = try {
+            intent.resolveActivity(packageManager) != null
+        } catch (_: Throwable) {
+            false
+        }
+        if (hasSystemRecognizerActivity) {
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQ_VOICE_SEARCH)
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Fall through to in-app SpeechRecognizer / Fire TV remote mic fallback
+            } catch (_: SecurityException) {
+                // Fall through to in-app SpeechRecognizer / Fire TV remote mic fallback
+            } catch (_: Exception) {
+                // Fall through to in-app SpeechRecognizer / Fire TV remote mic fallback
+            }
+        }
+
+        val canUseInAppRecognizer = try {
+            SpeechRecognizer.isRecognitionAvailable(this)
+        } catch (_: Throwable) {
+            false
+        }
+        if (canUseInAppRecognizer) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                startInAppSpeechRecognizer()
+            } else {
+                pendingVoiceSearchAfterPermission = true
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM)
+            }
+            return
+        }
+
+        // Fire TV Stick / AOSP devices without third-party speech APIs:
+        // open the keyboard where the Alexa / remote microphone key works natively.
+        focusSearchWithKeyboardFallback("Press the mic button on your remote or keyboard to speak")
+    }
+
+    private fun startInAppSpeechRecognizer() {
+        cancelInAppSpeechRecognizer()
         try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQ_VOICE_SEARCH)
-        } catch (_: ActivityNotFoundException) {
-            showToast("Voice recognition is not available on this TV")
+            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            speechRecognizer = recognizer
+            isVoiceListening = true
+            updateVoiceButtonListeningState(true)
+            showToast("Listening… Speak channel name")
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) = Unit
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() {
+                    updateVoiceButtonListeningState(false)
+                }
+
+                override fun onError(error: Int) {
+                    val wasListening = isVoiceListening
+                    cancelInAppSpeechRecognizer()
+                    if (!wasListening) return
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> showToast("Didn't catch that — try again")
+                        SpeechRecognizer.ERROR_NETWORK,
+                        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> showToast("Voice search needs an internet connection")
+                        else -> focusSearchWithKeyboardFallback("Press the mic button on your remote or keyboard to speak")
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val spoken = matches?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                    cancelInAppSpeechRecognizer()
+                    if (spoken.isNotEmpty()) {
+                        handleSpokenQuery(spoken, forcePlay = false)
+                    } else {
+                        showToast("Didn't catch that — try again")
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull { it.isNotBlank() }
+                        ?.trim()
+                        .orEmpty()
+                    if (partial.isNotEmpty() && isSearchMode) {
+                        val box = activeSearchEditText()
+                        box.setText(partial)
+                        box.setSelection(partial.length)
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            })
+            val listenIntent = buildVoiceRecognitionIntent().apply {
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            }
+            recognizer.startListening(listenIntent)
+        } catch (_: Throwable) {
+            cancelInAppSpeechRecognizer()
+            focusSearchWithKeyboardFallback("Press the mic button on your remote or keyboard to speak")
         }
+    }
+
+    private fun cancelInAppSpeechRecognizer() {
+        isVoiceListening = false
+        updateVoiceButtonListeningState(false)
+        speechRecognizer?.let { r ->
+            try {
+                r.cancel()
+            } catch (_: Throwable) {
+            }
+            try {
+                r.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+        speechRecognizer = null
+    }
+
+    private fun updateVoiceButtonListeningState(listening: Boolean) {
+        val alpha = if (listening) 0.65f else 1f
+        val tint = if (listening) ColorStateList.valueOf(Color.parseColor("#FF5252")) else null
+        if (::btnVoiceSearch.isInitialized) {
+            btnVoiceSearch.alpha = alpha
+            if (tint != null) {
+                btnVoiceSearch.imageTintList = tint
+            }
+        }
+        if (::btnPortraitVoiceSearch.isInitialized) {
+            btnPortraitVoiceSearch.alpha = alpha
+            if (tint != null) {
+                btnPortraitVoiceSearch.imageTintList = tint
+            }
+        }
+        if (!listening && ::settings.isInitialized) {
+            val accent = AccentStyler.parseColor(settings.effectiveAccentHex())
+            val iconTint = AccentStyler.pillTextColor(accent)
+            if (::btnVoiceSearch.isInitialized) btnVoiceSearch.imageTintList = iconTint
+            if (::btnPortraitVoiceSearch.isInitialized) btnPortraitVoiceSearch.imageTintList = iconTint
+        }
+    }
+
+    private fun focusSearchWithKeyboardFallback(message: String) {
+        openSearchUi(clearList = false)
+        val box = activeSearchEditText()
+        box.requestFocus()
+        box.post {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(box, InputMethodManager.SHOW_IMPLICIT)
+        }
+        showToast(message)
+    }
+
+    private fun handleVoiceOrSearchIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        val isPlayAction = action == MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH
+        val isSearchAction = action == Intent.ACTION_SEARCH || action == ACTION_GMS_SEARCH
+        if (!isPlayAction && !isSearchAction) return
+
+        val query = sequenceOf(
+            intent.getStringExtra(SearchManager.QUERY),
+            intent.getStringExtra(MediaStore.EXTRA_MEDIA_TITLE),
+            intent.getStringExtra(Intent.EXTRA_TEXT)
+        ).firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+
+        // Clear action so configuration changes/recreation won't re-trigger the command
+        intent.action = Intent.ACTION_MAIN
+        if (query.isNotEmpty()) {
+            handleSpokenQuery(query, forcePlay = isPlayAction)
+        } else {
+            launchVoiceSearch()
+        }
+    }
+
+    private fun handleSpokenQuery(rawText: String, forcePlay: Boolean) {
+        val cleanedRaw = rawText.trim()
+        if (cleanedRaw.isEmpty()) return
+        if (allChannels.isEmpty()) {
+            pendingVoiceCommand = PendingVoiceCommand(cleanedRaw, forcePlay)
+            showToast("Searching once channels load…")
+            return
+        }
+        pendingVoiceCommand = null
+        val parsed = VoiceCommandParser.parse(cleanedRaw, defaultToPlay = forcePlay)
+        if (parsed.channelNumber != null) {
+            val match = allChannels.firstOrNull { it.number == parsed.channelNumber }
+            if (match != null) {
+                isSearchMode = false
+                hideSoftKeyboard()
+                tuneChannel(match, preferredLangOverride())
+                if (!isPhonePortrait()) setUiState(UiState.BANNER)
+                showToast("Playing ${match.number}. ${match.name}")
+                return
+            }
+        }
+        val query = parsed.query.ifBlank { cleanedRaw }
+        if (parsed.action == ParsedVoiceCommand.Action.PLAY) {
+            val matches = repository.filterChannels(
+                channels = allChannels,
+                filterMode = FilterMode.Search(query),
+                excludedLanguages = settings.excludedLanguages,
+                favourites = settings.favourites,
+                recentNames = settings.recentlyViewed
+            )
+            val normQ = query.lowercase(Locale.ROOT)
+            val best = matches.firstOrNull { it.name.equals(query, ignoreCase = true) }
+                ?: matches.firstOrNull { it.normalizedName.equals(normQ, ignoreCase = true) }
+                ?: matches.firstOrNull { it.name.lowercase(Locale.ROOT).startsWith(normQ) }
+                ?: matches.firstOrNull()
+            if (best != null) {
+                isSearchMode = false
+                hideSoftKeyboard()
+                activeFilterMode = FilterMode.Search(query)
+                activeFilterLabel = "Search: $query"
+                activeZapList = matches
+                tuneChannel(best, preferredLangOverride())
+                if (!isPhonePortrait()) setUiState(UiState.BANNER)
+                showToast("Playing ${best.name}")
+                return
+            }
+            showToast("No channel found for \"$query\"")
+        }
+
+        openSearchUi(clearList = false)
+        pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+        val box = activeSearchEditText()
+        box.setText(query)
+        box.setSelection(query.length)
+        pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+        applyInstantSearchPreview(query, focusFirstResult = true)
     }
 
     @Deprecated("Deprecated in Java")
@@ -1364,18 +1665,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_VOICE_SEARCH && resultCode == RESULT_OK) {
             val matches = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+            val spoken = matches?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
             if (spoken.isNotEmpty()) {
-                isSearchMode = true
-                leftMenuContainer.visibility = View.VISIBLE
-                searchBarContainer.visibility = View.VISIBLE
-                searchEditText.setText(spoken)
-                searchEditText.setSelection(spoken.length)
-                if (searchPreviewResults.isNotEmpty()) {
-                    menuRecyclerView.post {
-                        menuRecyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                    }
-                }
+                handleSpokenQuery(spoken, forcePlay = false)
             }
         }
     }
@@ -1765,6 +2057,12 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                 }
             }
         }
+        val queuedVoice = pendingVoiceCommand
+        if (queuedVoice != null && allChannels.isNotEmpty()) {
+            pendingVoiceCommand = null
+            handleSpokenQuery(queuedVoice.rawQuery, queuedVoice.forcePlay)
+            return
+        }
         val visibleChannels = ChannelZapNavigator.visiblePool(activeZapList, allChannels, settings.excludedLanguages)
         if (autoTuneIfIdle && settings.hasCompletedSetup && currentChannel == null && visibleChannels.isNotEmpty()) {
             val lastName = settings.lastChannelNormalizedName
@@ -1850,18 +2148,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             item.id == "fav" -> openChannelList(FilterMode.Favourites, "My Favourites", fromLang = false)
             item.id == "hd" -> openChannelList(FilterMode.HdChannels, "HD Channels", fromLang = false)
             item.id == "search" -> {
-                isSearchMode = true
-                mainHandler.removeCallbacks(hideTvGuideRunnable)
-                searchBarContainer.visibility = View.VISIBLE
-                portraitSearchContainer.visibility = View.VISIBLE
-                menuAdapter.submitList(emptyList())
-                if (isPhonePortrait()) {
-                    portraitSearchEditText.setText("")
-                    portraitSearchEditText.requestFocus()
-                } else {
-                    searchEditText.setText("")
-                    searchEditText.requestFocus()
-                }
+                openSearchUi(clearList = true)
+                val box = activeSearchEditText()
+                box.setText("")
+                box.requestFocus()
             }
             item.id.startsWith("search_ch:") -> {
                 val norm = item.id.removePrefix("search_ch:")
@@ -2539,8 +2829,13 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             setUiState(UiState.NUM_PAD)
             return true
         }
-        if (keyCode == KeyEvent.KEYCODE_SEARCH || keyCode == KeyEvent.KEYCODE_VOICE_ASSIST) {
-            launchVoiceSearch()
+        if (keyCode == KeyEvent.KEYCODE_SEARCH ||
+            keyCode == KeyEvent.KEYCODE_VOICE_ASSIST ||
+            keyCode == KeyEvent.KEYCODE_ASSIST
+        ) {
+            if (event.repeatCount == 0) {
+                launchVoiceSearch()
+            }
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_MENU) {
@@ -2594,6 +2889,11 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (isVoiceListening) {
+            cancelInAppSpeechRecognizer()
+            showToast("Voice search cancelled")
+            return
+        }
         if (digitBuffer.isNotEmpty()) {
             digitBuffer.setLength(0)
             mainHandler.removeCallbacks(commitDigitsRunnable)
@@ -2909,6 +3209,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelInAppSpeechRecognizer()
         orientationUnlockListener?.disable()
         orientationUnlockListener = null
         mainHandler.removeCallbacksAndMessages(null)
@@ -2938,8 +3239,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     companion object {
+        private const val ACTION_GMS_SEARCH = "com.google.android.gms.actions.SEARCH_ACTION"
         private const val REQ_VOICE_SEARCH = 2001
         private const val REQ_STORAGE_PERM = 2002
+        private const val REQ_AUDIO_PERM = 2003
         private const val TV_GUIDE_TIMEOUT_MS = 10_000L
     }
 }

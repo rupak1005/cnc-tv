@@ -120,6 +120,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           INPUT_TAG: ${{ inputs.tag_name }}
@@ -145,10 +146,11 @@ jobs:
 
           > If built without repository signing secrets, the APK uses the Android Debug certificate — uninstall any differently-signed \`cnc tv\` install before sideloading.
           EOF
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_FILE" "$SHA_FILE" --clobber
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" "$SHA_FILE" -R "$GH_REPO" --clobber
           else
             gh release create "$TAG" "$APK_FILE" "$SHA_FILE" \
+              -R "$GH_REPO" \
               --target "$COMMIT_SHA" \
               --title "cnc tv ${TAG}" \
               --notes-file release_notes.md

@@ -41,6 +41,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -173,8 +174,8 @@ class TvPlayerManager(
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(9, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val dashOkHttpClient: OkHttpClient = sharedOkHttpClient.newBuilder()
@@ -199,9 +200,10 @@ class TvPlayerManager(
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
+    // Resilient timeouts for live HLS/progressive segments on variable WiFi/mobile networks
     private val fastOkHttpClient: OkHttpClient = sharedOkHttpClient.newBuilder()
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(4500, TimeUnit.MILLISECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val stallWatchdogRunnable = Runnable {
@@ -504,28 +506,26 @@ class TvPlayerManager(
     private fun buildPlayer(): ExoPlayer {
         val delayMs = liveDelaySeconds * 1000
         val minBuf = max(bufferPreset.minBufferMs, delayMs + 4_000)
-        val maxBuf = max(bufferPreset.maxBufferMs, minBuf + 12_000)
-        val fastStartMs = when (bufferPreset) {
-            BufferPreset.LOW -> 250
-            BufferPreset.BALANCED -> 250
-            BufferPreset.HIGH -> 450
-            BufferPreset.EXTRA_HIGH -> 700
-        }
-        val rebufferMs = bufferPreset.rebufferMs.coerceAtMost(1_200)
+        val maxBuf = max(bufferPreset.maxBufferMs, minBuf + 15_000)
+        val playbackBufMs = bufferPreset.playbackBufferMs.coerceAtLeast(1_000).coerceAtMost(minBuf)
+        val rebufferMs = bufferPreset.rebufferMs.coerceAtLeast(2_000).coerceAtMost(minBuf)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(minBuf, maxBuf, fastStartMs, rebufferMs)
-            .setBackBuffer(2_000, false)
+            .setBufferDurationsMs(minBuf, maxBuf, playbackBufMs, rebufferMs)
+            .setBackBuffer(8_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        // Fast adaptive track selector: starts immediately on Auto and snaps to HD/FHD quickly
+        // Stable live-TV ABR selector: avoid premature upswitches that starve playback and freeze frames
         val adaptiveFactory = AdaptiveTrackSelection.Factory(
-            /* minDurationForQualityIncreaseMs = */ 1_500,
-            /* maxDurationForQualityDecreaseMs = */ 5_000,
-            /* minDurationToRetainAfterDiscardMs = */ 3_000,
-            /* bandwidthFraction = */ 0.85f
+            /* minDurationForQualityIncreaseMs = */ 6_000,
+            /* maxDurationForQualityDecreaseMs = */ 15_000,
+            /* minDurationToRetainAfterDiscardMs = */ 10_000,
+            /* bandwidthFraction = */ 0.70f
         )
         val trackSelector = DefaultTrackSelector(context.applicationContext, adaptiveFactory)
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(context.applicationContext)
+            .setInitialBitrateEstimate(1_500_000L)
+            .build()
 
         val renderersFactory = DefaultRenderersFactory(context.applicationContext)
             .setEnableDecoderFallback(true)
@@ -540,6 +540,7 @@ class TvPlayerManager(
 
         return ExoPlayer.Builder(context.applicationContext, renderersFactory)
             .setTrackSelector(trackSelector)
+            .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
@@ -1754,7 +1755,7 @@ class TvPlayerManager(
             if (appliedOverride) {
                 builder.clearVideoSizeConstraints()
             } else {
-                builder.setMinVideoSize(0, activeExactHeight)
+                builder.setMinVideoSize(0, 0)
                 builder.setMaxVideoSize(Int.MAX_VALUE, activeExactHeight)
             }
         } else if (activeMaxHeight > 0) {

@@ -29,6 +29,7 @@ import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -257,6 +258,51 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var hasVideoFrameVisible: Boolean = false
     private var channelFailedShowing: Boolean = false
     private var errorToastActive: Boolean = false
+    private var lastKnownOrientation: Int = Configuration.ORIENTATION_UNDEFINED
+    private var pendingUnlockTargetOrientation: Int? = null
+    private var orientationUnlockListener: OrientationEventListener? = null
+
+    private fun isSystemAutoRotateEnabled(): Boolean = try {
+        Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun ensureOrientationUnlockListener(): OrientationEventListener {
+        orientationUnlockListener?.let { return it }
+        val listener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val target = pendingUnlockTargetOrientation ?: run {
+                    disable()
+                    return
+                }
+                if (!isSystemAutoRotateEnabled()) return
+                val matchesTarget = when (target) {
+                    Configuration.ORIENTATION_LANDSCAPE -> orientation in 60..120 || orientation in 240..300
+                    Configuration.ORIENTATION_PORTRAIT -> orientation <= 30 || orientation >= 330
+                    else -> false
+                }
+                if (matchesTarget) {
+                    pendingUnlockTargetOrientation = null
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    disable()
+                }
+            }
+        }
+        orientationUnlockListener = listener
+        return listener
+    }
+
+    private fun requestTemporaryOrientation(activityOrientation: Int, targetConfigOrientation: Int) {
+        if (isTvDevice) return
+        requestedOrientation = activityOrientation
+        pendingUnlockTargetOrientation = targetConfigOrientation
+        val listener = ensureOrientationUnlockListener()
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        }
+    }
 
     private val hideGestureOsdRunnable = Runnable {
         gestureOsd.visibility = View.GONE
@@ -306,8 +352,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         requestedOrientation = if (isTvDevice) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
+        lastKnownOrientation = resources.configuration.orientation
         setContentView(R.layout.activity_main)
 
         settings = SettingsStore(this)
@@ -353,6 +400,9 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         mainHandler.removeCallbacks(clockTickRunnable)
         mainHandler.post(clockTickRunnable)
+        if (!isTvDevice && pendingUnlockTargetOrientation != null) {
+            ensureOrientationUnlockListener().takeIf { it.canDetectOrientation() }?.enable()
+        }
         playerManager.resumeCurrentChannel()
     }
 
@@ -363,6 +413,24 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val prevOrientation = lastKnownOrientation
+        lastKnownOrientation = newConfig.orientation
+        val orientationChanged = prevOrientation != Configuration.ORIENTATION_UNDEFINED &&
+            prevOrientation != newConfig.orientation
+        if (!isTvDevice && !isInPipMode && orientationChanged) {
+            when (newConfig.orientation) {
+                Configuration.ORIENTATION_LANDSCAPE -> {
+                    if (uiState == UiState.TV_GUIDE && !isSearchMode) {
+                        setUiState(UiState.FULLSCREEN)
+                    }
+                }
+                Configuration.ORIENTATION_PORTRAIT -> {
+                    if (uiState == UiState.FULLSCREEN || uiState == UiState.BANNER) {
+                        setUiState(UiState.TV_GUIDE)
+                    }
+                }
+            }
+        }
         rootContainer.post {
             applyResponsiveLayout()
             applyAspectRatio()
@@ -372,6 +440,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onStop() {
         super.onStop()
+        orientationUnlockListener?.disable()
         mainHandler.removeCallbacks(clockTickRunnable)
         mainHandler.removeCallbacks(hideBannerRunnable)
         mainHandler.removeCallbacks(hideTvGuideRunnable)
@@ -616,18 +685,25 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             val h = bottom - top
             val portrait = isPhonePortrait()
             if (w != lastLayoutWidth || h != lastLayoutHeight || portrait != lastLayoutPortrait) {
+                val portraitChanged = lastLayoutPortrait != null && portrait != lastLayoutPortrait
                 lastLayoutWidth = w
                 lastLayoutHeight = h
                 lastLayoutPortrait = portrait
                 applyResponsiveLayout()
                 applyAspectRatio()
+                if (portraitChanged) {
+                    refreshPortraitOrOverlayVisibility()
+                }
             }
         }
         menuBackIcon.setOnClickListener { @Suppress("DEPRECATION") onBackPressed() }
         channelListBackIcon.setOnClickListener { @Suppress("DEPRECATION") onBackPressed() }
         portraitBackIcon.setOnClickListener { @Suppress("DEPRECATION") onBackPressed() }
         btnPortraitFullscreen.setOnClickListener {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            requestTemporaryOrientation(
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+                Configuration.ORIENTATION_LANDSCAPE
+            )
             setUiState(UiState.FULLSCREEN)
         }
         btnBannerPip.visibility =
@@ -1369,6 +1445,14 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         if (loadingCard.translationY != targetTranslationY) {
             loadingCard.translationY = targetTranslationY
+        }
+        val spinnerTranslationY = if (portrait) {
+            (portraitVideoHeightPx() / 2f) - (totalH / 2f)
+        } else {
+            0f
+        }
+        if (bufferingSpinner.translationY != spinnerTranslationY) {
+            bufferingSpinner.translationY = spinnerTranslationY
         }
     }
 
@@ -2561,7 +2645,10 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
             }
             UiState.FULLSCREEN -> {
                 if (!isTvDevice && !isPhonePortrait()) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    requestTemporaryOrientation(
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                        Configuration.ORIENTATION_PORTRAIT
+                    )
                     setUiState(UiState.TV_GUIDE)
                     return
                 }
@@ -2822,6 +2909,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     override fun onDestroy() {
         super.onDestroy()
+        orientationUnlockListener?.disable()
+        orientationUnlockListener = null
         mainHandler.removeCallbacksAndMessages(null)
         bgExecutor.shutdownNow()
         recorder.release()

@@ -179,7 +179,7 @@ Engineered to stay fast and light on low-RAM TV sticks, older set-top boxes, and
 
 ### Android
 - **Version row in Settings** displaying the installed version (`v2.3.0`, `versionCode 5`).
-- **Removed Donate entry** from the Settings menu (kept `com.google.zxing:core:3.5.3` while `DonateOverlay.kt` remains in the source tree so builds stay green).
+- **Removed Donate screen & ZXing** — removed the Settings entry along with unused `DonateOverlay.kt`, `overlay_donate.xml`, `ic_donate.xml`, and `com.google.zxing:core:3.5.3` for a smaller APK.
 - **Performance & Size Pass** — `CNCT v1` binary cache, pooled OkHttp across player & recorder, `DiffUtil` adapters, debounced search, shared bounded I/O pool, and subsetted Google Sans fonts.
 - **Automated CI & Releases** — GitHub Actions workflow runs unit tests, builds the R8 release APK, and publishes formatted releases with SHA-256 checksums.
 

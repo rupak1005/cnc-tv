@@ -3,7 +3,7 @@ name: Build & Release APK
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*", "cnctv*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -13,7 +13,11 @@ on:
         type: boolean
         default: false
       tag_name:
-        description: "Release tag (used when create_release is true, e.g. v2.2.0-perf.1)"
+        description: "Release tag (used when create_release is true, e.g. v2.3.0 or cnctv4)"
+        type: string
+        default: ""
+      whats_new:
+        description: "Optional What's New bullet lines (defaults to RELEASE_NOTES.md or commits since previous tag)"
         type: string
         default: ""
 
@@ -33,6 +37,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -68,23 +74,92 @@ jobs:
       - name: Run unit tests & build release APK
         run: bash ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-      - name: Package APK and checksum
+      - name: Package APK, checksum, and release notes
         id: pkg
+        env:
+          INPUT_WHATS_NEW: ${{ inputs.whats_new }}
         run: |
           VERSION="$(grep -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | cut -d'"' -f2)"
+          VERSION_CODE="$(grep -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')"
+          MIN_SDK="$(grep -oE 'minSdk\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')"
+          TARGET_SDK="$(grep -oE 'targetSdk\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+')"
           if [ -z "$VERSION" ]; then VERSION="dev"; fi
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            APK_TAG="${GITHUB_REF_NAME}"
+          if [ -z "$VERSION_CODE" ]; then VERSION_CODE="0"; fi
+          if [ -z "$MIN_SDK" ]; then MIN_SDK="24"; fi
+          if [ -z "$TARGET_SDK" ]; then TARGET_SDK="35"; fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/* || ( "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ) ]]; then
+            APK_NAME="app-release${VERSION}.apk"
           else
-            APK_TAG="v${VERSION}-${GITHUB_SHA::7}"
+            APK_NAME="app-release${VERSION}-${GITHUB_SHA::7}.apk"
           fi
+
           mkdir -p dist
-          APK_NAME="cnctv-${APK_TAG}.apk"
           cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
           (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          APK_SIZE="$(du -h "dist/${APK_NAME}" | cut -f1)"
+          SHA256="$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")"
+
+          if [ -n "$INPUT_WHATS_NEW" ]; then
+            printf '%s\n' "$INPUT_WHATS_NEW" > dist/whats_new.md
+          elif [ -s RELEASE_NOTES.md ]; then
+            cat RELEASE_NOTES.md > dist/whats_new.md
+          else
+            PREV_TAG="$(git describe --tags --abbrev=0 --exclude="${GITHUB_REF_NAME}" HEAD^ 2>/dev/null || true)"
+            if [ -n "$PREV_TAG" ]; then
+              RANGE="${PREV_TAG}..HEAD"
+            else
+              RANGE="-n 10 HEAD"
+            fi
+            # shellcheck disable=SC2086
+            CHANGES="$(git log $RANGE --no-merges --pretty=format:'- %s (`%h`)' || true)"
+            if [ -z "$CHANGES" ]; then
+              CHANGES="- Maintenance update and stability improvements (\`${GITHUB_SHA::7}\`)"
+            fi
+            printf '%s\n' "$CHANGES" > dist/whats_new.md
+          fi
+
+          MIN_ANDROID="Android ${MIN_SDK}"
+          TARGET_ANDROID="Android ${TARGET_SDK}"
+          case "$MIN_SDK" in
+            24) MIN_ANDROID="Android 7.0 (API 24)" ;;
+            26) MIN_ANDROID="Android 8.0 (API 26)" ;;
+            28) MIN_ANDROID="Android 9.0 (API 28)" ;;
+            *) MIN_ANDROID="API ${MIN_SDK}" ;;
+          esac
+          case "$TARGET_SDK" in
+            34) TARGET_ANDROID="Android 14 (API 34)" ;;
+            35) TARGET_ANDROID="Android 15 (API 35)" ;;
+            36) TARGET_ANDROID="Android 16 (API 36)" ;;
+            *) TARGET_ANDROID="API ${TARGET_SDK}" ;;
+          esac
+
+          cat <<EOF > dist/release_notes.md
+          ## What's New
+
+          $(cat dist/whats_new.md)
+
+          ## Build Info
+
+          - **Version:** \`v${VERSION}\` (\`versionCode ${VERSION_CODE}\`)
+          - **File:** \`${APK_NAME}\` (**${APK_SIZE}**, R8 minified, resource shrunk)
+          - **SHA-256:** \`${SHA256}\`
+          - **Min SDK / Target SDK:** ${MIN_ANDROID} / ${TARGET_ANDROID}
+          - **Commit:** \`${GITHUB_SHA::7}\`
+
+          ## Included Features
+
+          - Manifest Settings & auto-sync schedule
+          - Display & Navigation, Theme Switcher Studio (\`Liquid Glass\` / \`Classic Dark\`)
+          - Playback & Streaming (HLS/DASH, ClearKey/Widevine, format priority, auto failover, HLS recording)
+
+          > If built without repository signing secrets, the APK uses the Android Debug certificate — uninstall any differently-signed \`cnc tv\` install before sideloading.
+          EOF
+
+          printf '%s' "$VERSION" > dist/version.txt
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
-          echo "apk_tag=${APK_TAG}" >> "$GITHUB_OUTPUT"
-          echo "apk_size=$(du -h "dist/${APK_NAME}" | cut -f1)" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
           cat "dist/${APK_NAME}.sha256"
 
       - name: Upload APK artifact
@@ -94,6 +169,8 @@ jobs:
           path: |
             dist/*.apk
             dist/*.sha256
+            dist/release_notes.md
+            dist/version.txt
           retention-days: 30
           if-no-files-found: error
 
@@ -104,7 +181,10 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+    if: >-
+      startsWith(github.ref, 'refs/tags/') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.create_release)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -126,32 +206,24 @@ jobs:
           INPUT_TAG: ${{ inputs.tag_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
+          VERSION="$(cat dist/version.txt)"
           if [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
           elif [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
           else
-            VERSION="$(basename dist/*.apk .apk | sed 's/^cnctv-//')"
-            TAG="$VERSION"
+            TAG="v${VERSION}"
           fi
           APK_FILE="$(ls dist/*.apk | head -n1)"
           SHA_FILE="${APK_FILE}.sha256"
-          cat <<EOF > release_notes.md
-          Automated release build from commit \`${COMMIT_SHA::7}\`.
-
-          ### Verification
-          - **File:** \`$(basename "$APK_FILE")\`
-          - **Size:** $(du -h "$APK_FILE" | cut -f1)
-          - **SHA-256:** \`$(cut -d' ' -f1 "$SHA_FILE")\`
-
-          > If built without repository signing secrets, the APK uses the Android Debug certificate — uninstall any differently-signed \`cnc tv\` install before sideloading.
-          EOF
           if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_FILE" "$SHA_FILE" -R "$GH_REPO" --clobber
+            gh release edit "$TAG" -R "$GH_REPO" --title "cnc tv ${VERSION}" --notes-file dist/release_notes.md
           else
             gh release create "$TAG" "$APK_FILE" "$SHA_FILE" \
               -R "$GH_REPO" \
               --target "$COMMIT_SHA" \
-              --title "cnc tv ${TAG}" \
-              --notes-file release_notes.md
+              --title "cnc tv ${VERSION}" \
+              --notes-file dist/release_notes.md \
+              --latest
           fi

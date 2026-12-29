@@ -2,12 +2,16 @@ package app.cnctv.ui.dialog
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -55,6 +59,7 @@ class SetupOverlay(
     private val themeInterp = DecelerateInterpolator()
     private var themeCardViews: Map<String, View> = emptyMap()
     private var themeCheckViews: Map<String, TextView> = emptyMap()
+    private var themeNormalDrawables: Map<String, GradientDrawable> = emptyMap()
     private var themesBuilt = false
 
     private var currentStep = Step.MANIFEST
@@ -364,26 +369,78 @@ class SetupOverlay(
 
     private fun buildGlassThemeGrid() {
         themesGrid.removeAllViews()
+        themesScroll.isFocusable = false
+        themesScroll.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        themesGrid.isFocusable = false
+
         val d = context.resources.displayMetrics.density
         val gap = (10f * d).roundToInt()
         val padH = (12f * d).roundToInt()
         val padV = (12f * d).roundToInt()
         val cards = LinkedHashMap<String, View>()
         val checks = LinkedHashMap<String, TextView>()
+        val normalDrawables = LinkedHashMap<String, GradientDrawable>()
+        val orderedCards = ArrayList<View>(ThemePresets.PRESETS.size)
+        val presets = ThemePresets.PRESETS
+        val total = presets.size
 
-        ThemePresets.PRESETS.forEachIndexed { idx, preset ->
+        if (btnBack.id == View.NO_ID) btnBack.id = View.generateViewId()
+        if (btnNext.id == View.NO_ID) btnNext.id = View.generateViewId()
+
+        presets.forEachIndexed { idx, preset ->
             val pAccent = AccentStyler.parseColor(preset.accentHex)
+            val glassBase = AccentStyler.glassPanelDrawable(
+                opacityPercent = 56,
+                cornerRadiiPx = AccentStyler.uniformRadii(16f * d),
+                strokePx = (1f * d).roundToInt().coerceAtLeast(1),
+                liquidGlass = preset.liquidGlass,
+                accentColor = pAccent
+            )
+            val borderStroke = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 16f * d
+                setColor(Color.TRANSPARENT)
+                setStroke((1f * d).roundToInt().coerceAtLeast(1), Color.argb(if (preset.liquidGlass) 66 else 38, 255, 255, 255))
+            }
+            val normal = LayerDrawable(arrayOf(glassBase, borderStroke))
+            val focused = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 16f * d
+                setColor(Color.argb(if (preset.liquidGlass) 150 else 210, Color.red(pAccent) / 4, Color.green(pAccent) / 4, Color.blue(pAccent) / 4))
+                setStroke((2.5f * d).roundToInt().coerceAtLeast(2), pAccent)
+            }
+            val cardBg = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), focused)
+                addState(intArrayOf(android.R.attr.state_pressed), focused)
+                addState(intArrayOf(), normal)
+            }
+
             val card = LinearLayout(context).apply {
+                id = View.generateViewId()
                 orientation = LinearLayout.VERTICAL
                 isClickable = true
                 isFocusable = true
+                isFocusableInTouchMode = false
+                background = cardBg
                 setPadding(padH, padV, padH, padV)
                 setOnClickListener {
                     selectedTheme = preset
-                    selectedAccentHex = preset.accentHex
-                    updateGlassThemeCardStyles()
-                    applyTheme(preset.liquidGlass, preset.opacityPercent, pAccent)
-                    onAccentPreview(pAccent)
+                    applySelectedThemePreset(preset)
+                    finishSetup()
+                }
+                setOnKeyListener { _, keyCode, event ->
+                    if (event.action == KeyEvent.ACTION_UP &&
+                        (keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                            keyCode == KeyEvent.KEYCODE_ENTER ||
+                            keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                    ) {
+                        selectedTheme = preset
+                        applySelectedThemePreset(preset)
+                        finishSetup()
+                        true
+                    } else {
+                        false
+                    }
                 }
                 setOnFocusChangeListener { v, hasFocus ->
                     v.animate()
@@ -398,6 +455,11 @@ class SetupOverlay(
                         updateGlassThemeCardStyles()
                         applyTheme(preset.liquidGlass, preset.opacityPercent, pAccent)
                         onAccentPreview(pAccent)
+                        v.post {
+                            if (v.isAttachedToWindow) {
+                                v.requestRectangleOnScreen(Rect(0, 0, v.width, v.height), false)
+                            }
+                        }
                     }
                 }
             }
@@ -475,44 +537,72 @@ class SetupOverlay(
             themesGrid.addView(card, params)
             cards[preset.id] = card
             checks[preset.id] = check
+            normalDrawables[preset.id] = borderStroke
+            orderedCards.add(card)
         }
+
+        // Explicit 2-column D-pad routing so TV remotes move cleanly across cards and down to Back / Finish
+        val lastRowStart = ((total - 1) / 2) * 2
+        for (i in orderedCards.indices) {
+            val c = orderedCards[i]
+            val col = i % 2
+            c.nextFocusLeftId = if (col == 1) orderedCards[i - 1].id else c.id
+            c.nextFocusRightId = if (col == 0 && i + 1 < total) orderedCards[i + 1].id else c.id
+            c.nextFocusUpId = if (i >= 2) orderedCards[i - 2].id else c.id
+            c.nextFocusDownId = when {
+                i + 2 < total -> orderedCards[i + 2].id
+                col == 0 -> btnBack.id
+                else -> btnNext.id
+            }
+        }
+        if (orderedCards.isNotEmpty()) {
+            val bottomLeft = orderedCards[lastRowStart]
+            val bottomRight = orderedCards.getOrNull(lastRowStart + 1) ?: bottomLeft
+            btnBack.nextFocusUpId = bottomLeft.id
+            btnNext.nextFocusUpId = bottomRight.id
+            btnBack.nextFocusRightId = btnNext.id
+            btnNext.nextFocusLeftId = btnBack.id
+        }
+
         themeCardViews = cards
         themeCheckViews = checks
+        themeNormalDrawables = normalDrawables
     }
 
     private fun updateGlassThemeCardStyles() {
         val d = context.resources.displayMetrics.density
-        val strokePx = (1f * d).roundToInt().coerceAtLeast(1)
-        val radiusPx = AccentStyler.uniformRadii(16f * d)
+        val strokeNormalPx = (1f * d).roundToInt().coerceAtLeast(1)
+        val strokeSelectedPx = (2f * d).roundToInt().coerceAtLeast(2)
         ThemePresets.PRESETS.forEach { preset ->
-            val card = themeCardViews[preset.id] ?: return@forEach
             val check = themeCheckViews[preset.id]
             val selected = preset.id == selectedTheme.id
             val pAccent = AccentStyler.parseColor(preset.accentHex)
-
-            val normal = AccentStyler.glassPanelDrawable(
-                opacityPercent = if (selected) 78 else 56,
-                cornerRadiiPx = radiusPx,
-                strokePx = if (selected) (2f * d).roundToInt() else strokePx,
-                liquidGlass = preset.liquidGlass,
-                accentColor = pAccent
-            )
-            val focused = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 16f * d
-                setColor(Color.argb(if (preset.liquidGlass) 150 else 210, Color.red(pAccent) / 4, Color.green(pAccent) / 4, Color.blue(pAccent) / 4))
-                setStroke((2f * d).roundToInt(), pAccent)
-            }
-            card.background = StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_focused), focused)
-                addState(intArrayOf(), normal)
+            themeNormalDrawables[preset.id]?.let { normal ->
+                val strokeColor = if (selected) {
+                    pAccent
+                } else if (preset.liquidGlass) {
+                    Color.argb(66, 255, 255, 255)
+                } else {
+                    Color.argb(38, 255, 255, 255)
+                }
+                normal.setStroke(if (selected) strokeSelectedPx else strokeNormalPx, strokeColor)
             }
             check?.visibility = if (selected) View.VISIBLE else View.INVISIBLE
         }
     }
 
     private fun finishSetup() {
-        settings.accentColorHex = selectedAccentHex
+        if (currentStep == Step.THEMES) {
+            settings.customThemeEnabled = true
+            settings.accentColorHex = selectedTheme.accentHex
+            settings.liquidGlassEnabled = selectedTheme.liquidGlass
+            settings.bgOpacityPercent = selectedTheme.opacityPercent
+            if (SettingsOverlay.isBlurSupported(context)) {
+                settings.overlayBlurRadius = if (selectedTheme.liquidGlass) selectedTheme.blurRadius else 0
+            }
+        } else {
+            settings.accentColorHex = selectedAccentHex
+        }
         if (selectedLanguages.isNotEmpty()) {
             settings.excludedLanguages = (ALL_LANGUAGES.toSet() - selectedLanguages)
         }

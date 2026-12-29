@@ -120,6 +120,83 @@ object StreamResolver {
     }
 
     /**
+     * Infers the actual stream format from an HTTP probe's Content-Type, first bytes, and
+     * final redirected URL. Used when a stream fails with unsupported/malformed format errors
+     * (e.g. extensionless IPTV URLs serving `#EXTM3U`, or `.m3u8` URLs serving raw MPEG-TS).
+     */
+    fun detectFormatFromProbe(
+        contentType: String,
+        prefixBytes: ByteArray,
+        finalUrl: String
+    ): StreamFormat? {
+        val urlFormat = detectFormat(finalUrl)
+        if (urlFormat != StreamFormat.AUTO) return urlFormat
+
+        val ct = contentType.trim().lowercase()
+        when {
+            ct.contains("mpegurl") || ct.contains("x-mpegurl") || ct.contains("vnd.apple.mpegurl") ->
+                return StreamFormat.HLS
+            ct.contains("dash+xml") || ct.contains("application/mpd") ->
+                return StreamFormat.DASH
+            ct.contains("vnd.ms-sstr") ->
+                return StreamFormat.SMOOTH_STREAMING
+            ct.contains("video/mp2t") || ct.contains("video/x-matroska") ||
+                ct.contains("video/webm") || ct.contains("video/x-flv") ||
+                ct.contains("audio/aac") || ct.contains("audio/mpeg") ->
+                return StreamFormat.PROGRESSIVE
+            ct.contains("video/mp4") ->
+                return StreamFormat.MP4
+        }
+
+        if (prefixBytes.isNotEmpty()) {
+            val text = try {
+                String(prefixBytes, 0, minOf(prefixBytes.size, 512), Charsets.UTF_8)
+                    .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            } catch (_: Exception) {
+                ""
+            }
+            if (text.startsWith("#EXTM3U", ignoreCase = true) || text.startsWith("#EXTINF", ignoreCase = true)) {
+                return StreamFormat.HLS
+            }
+            if (text.contains("<MPD", ignoreCase = true) || text.contains("urn:mpeg:dash:schema:mpd", ignoreCase = true)) {
+                return StreamFormat.DASH
+            }
+            if (text.contains("<SmoothStreamingMedia", ignoreCase = true)) {
+                return StreamFormat.SMOOTH_STREAMING
+            }
+            if (prefixBytes.size >= 8 &&
+                prefixBytes[4] == 'f'.code.toByte() &&
+                prefixBytes[5] == 't'.code.toByte() &&
+                prefixBytes[6] == 'y'.code.toByte() &&
+                prefixBytes[7] == 'p'.code.toByte()
+            ) {
+                return StreamFormat.MP4
+            }
+            if (prefixBytes.size >= 4 &&
+                prefixBytes[0] == 0x1A.toByte() &&
+                prefixBytes[1] == 0x45.toByte() &&
+                prefixBytes[2] == 0xDF.toByte() &&
+                prefixBytes[3] == 0xA3.toByte()
+            ) {
+                return StreamFormat.PROGRESSIVE
+            }
+            if (prefixBytes.size >= 3 &&
+                prefixBytes[0] == 'F'.code.toByte() &&
+                prefixBytes[1] == 'L'.code.toByte() &&
+                prefixBytes[2] == 'V'.code.toByte()
+            ) {
+                return StreamFormat.PROGRESSIVE
+            }
+            if (prefixBytes[0] == 0x47.toByte() &&
+                (prefixBytes.size < 189 || prefixBytes[188] == 0x47.toByte())
+            ) {
+                return StreamFormat.PROGRESSIVE
+            }
+        }
+        return null
+    }
+
+    /**
      * Detects whether a URL points to an MPEG-DASH (.mpd) manifest, including URLs with
      * query parameters, uppercase extensions, or `/dash/` manifest paths.
      */

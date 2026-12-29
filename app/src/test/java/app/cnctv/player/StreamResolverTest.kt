@@ -314,4 +314,37 @@ class StreamResolverTest {
         assertEquals("Hindi", TvPlayerManager.isoToDisplayName("hi-IN"))
         assertEquals("English", TvPlayerManager.isoToDisplayName("eng"))
     }
+
+    @Test
+    fun detectFormatFromProbe_identifies_hls_dash_ts_mp4_and_redirects() {
+        assertEquals(
+            StreamFormat.HLS,
+            StreamResolver.detectFormatFromProbe("application/vnd.apple.mpegurl", ByteArray(0), "https://cdn.example/live")
+        )
+        assertEquals(
+            StreamFormat.HLS,
+            StreamResolver.detectFormatFromProbe("text/plain", "#EXTM3U\n#EXT-X-VERSION:3".toByteArray(), "https://cdn.example/stream?id=1")
+        )
+        assertEquals(
+            StreamFormat.DASH,
+            StreamResolver.detectFormatFromProbe("application/octet-stream", "<?xml version=\"1.0\"?><MPD>".toByteArray(), "https://cdn.example/stream")
+        )
+        assertEquals(
+            StreamFormat.HLS,
+            StreamResolver.detectFormatFromProbe("", ByteArray(0), "https://cdn.example/redirected/index.m3u8?tok=1")
+        )
+        val tsBytes = ByteArray(190).apply {
+            this[0] = 0x47
+            this[188] = 0x47
+        }
+        assertEquals(
+            StreamFormat.PROGRESSIVE,
+            StreamResolver.detectFormatFromProbe("application/octet-stream", tsBytes, "https://cdn.example/live")
+        )
+        val mp4Bytes = byteArrayOf(0, 0, 0, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        assertEquals(
+            StreamFormat.MP4,
+            StreamResolver.detectFormatFromProbe("application/octet-stream", mp4Bytes, "https://cdn.example/video")
+        )
+    }
 }

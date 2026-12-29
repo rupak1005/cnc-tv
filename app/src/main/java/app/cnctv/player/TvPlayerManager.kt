@@ -123,6 +123,8 @@ class TvPlayerManager(
     private var prefetchFuture: Future<*>? = null
     private var pendingPrefetchRunnable: Runnable? = null
     private val fetchedBridgeSourceIndices = HashSet<Int>()
+    private val inFlightBridgeSourceIndices = HashSet<Int>()
+    @Volatile private var awaitingBridgeFallback: Boolean = false
 
     private var bufferPreset: BufferPreset = initialBufferPreset
     private var liveDelaySeconds: Int = initialLiveDelaySeconds
@@ -141,6 +143,8 @@ class TvPlayerManager(
     private var isManualLinkPinned = false
     private var widevineForcedL3ForCurrent = false
     private var currentCandidateReachedReady = false
+    private var autoRetryCount: Int = 0
+    private var pendingAutoRetryRunnable: Runnable? = null
     private var preferredLangCode: String? = null
     private var activeMaxHeight: Int = 0
     private var activeExactHeight: Int = 0
@@ -156,6 +160,8 @@ class TvPlayerManager(
     private var hlsChunklessDisabledForCurrent: Boolean = false
     private var zeeTokenRetriedForCurrent: Boolean = false
     private var lastPreparedWasDash: Boolean? = null
+    private val triedFormatsForCurrent = HashSet<StreamFormat>()
+    private var formatProbeInFlight: Boolean = false
 
     // Shared HTTP/2 connection-pooled OkHttpClient tuned for Android TV & Fire TV Stick instant zapping
     private val sharedOkHttpClient: OkHttpClient = OkHttpClient.Builder()
@@ -207,11 +213,22 @@ class TvPlayerManager(
             player.playbackState == Player.STATE_BUFFERING ||
             player.playbackState == Player.STATE_IDLE
         ) {
+            val wasPlaying = currentCandidateReachedReady && hasRenderedFirstFrame
+            val hasMoreCandidates = candidateIndex + 1 < candidates.size
+            val hasUnfetchedBridge = synchronized(fetchedBridgeSourceIndices) {
+                inFlightBridgeSourceIndices.isNotEmpty()
+            }
+            // Don't kill a live stream that was already playing over a brief rebuffer when no backup exists
+            if (wasPlaying && !hasMoreCandidates && !hasUnfetchedBridge && player.playbackState == Player.STATE_BUFFERING) {
+                Log.d(TAG, "Brief rebuffer on active stream with no backup — continuing playback: ${cand.url}")
+                scheduleStallWatchdog(rebufferTimeoutFor(cand))
+                return@Runnable
+            }
             healthTracker.recordCandidateOutcome(cand, succeeded = false)
             val reason = when {
-                currentCandidateReachedReady && hasRenderedFirstFrame -> "Stream stalled"
+                wasPlaying -> "Stream stalled"
                 cand is PlaybackCandidate.BridgeProxyHls -> "Proxy timeout"
-                else -> "4s timeout"
+                else -> "Connection timeout"
             }
             Log.w(TAG, "$reason on ${cand.url}, automatically switching server")
             tryNextCandidateOrFallback(gen, failoverReason = reason)
@@ -228,6 +245,7 @@ class TvPlayerManager(
             when (playbackState) {
                 Player.STATE_READY -> {
                     currentCandidateReachedReady = true
+                    autoRetryCount = 0
                     lastErrorMessage = ""
                     lastHttpStatusCode = 0
                     val ch = activeChannel
@@ -268,6 +286,7 @@ class TvPlayerManager(
 
         override fun onRenderedFirstFrame() {
             hasRenderedFirstFrame = true
+            autoRetryCount = 0
             cancelStallWatchdog()
             val cand = activeCandidate
             if (cand != null && candidateStartUptimeMs > 0L) {
@@ -406,6 +425,20 @@ class TvPlayerManager(
                     }
                 }
                 return
+            }
+
+            // Automatic format-sniffing & container fallback when a stream reports unsupported/malformed format
+            // (e.g. extensionless IPTV URLs serving HLS/DASH, or .m3u8 URLs serving raw MPEG-TS).
+            if (cand != null &&
+                !formatProbeInFlight &&
+                isFormatError(error) &&
+                (cand.url.startsWith("http://", ignoreCase = true) || cand.url.startsWith("https://", ignoreCase = true))
+            ) {
+                val gen = currentActiveGeneration()
+                if (gen >= 0) {
+                    probeAndRetryAlternateFormatAsync(gen, cand, reason)
+                    return
+                }
             }
 
             // Automatic ZeeAuthLazy token refresh once on HTTP 401/403/410 for __hdnea__/Jio streams
@@ -557,6 +590,17 @@ class TvPlayerManager(
         defaultMaxHeight: Int,
         preferredLinkUrl: String? = null
     ) {
+        autoRetryCount = 0
+        playChannelInternal(channel, preferredProvider, preferredLanguageName, defaultMaxHeight, preferredLinkUrl)
+    }
+
+    private fun playChannelInternal(
+        channel: Channel,
+        preferredProvider: String?,
+        preferredLanguageName: String?,
+        defaultMaxHeight: Int,
+        preferredLinkUrl: String? = null
+    ) {
         cancelStallWatchdog()
         cancelInFlightFallback()
         listener.onCues(emptyList())
@@ -569,7 +613,11 @@ class TvPlayerManager(
         widevineForcedL3ForCurrent = false
         lastErrorMessage = ""
         lastHttpStatusCode = 0
-        synchronized(fetchedBridgeSourceIndices) { fetchedBridgeSourceIndices.clear() }
+        synchronized(fetchedBridgeSourceIndices) {
+            fetchedBridgeSourceIndices.clear()
+            inFlightBridgeSourceIndices.clear()
+        }
+        awaitingBridgeFallback = false
 
         val tracker = if (preferredLinkUrl.isNullOrBlank()) healthTracker else null
         val gen = session.startNewTune(channel, preferredProvider, tracker)
@@ -662,18 +710,47 @@ class TvPlayerManager(
             for ((srcIdx, source) in ordered) {
                 if (!session.isActiveGeneration(gen) || Thread.currentThread().isInterrupted) return@submit
                 if (source.addonBase.isBlank() || source.rawCncId.isBlank()) continue
-                val alreadyFetched = synchronized(fetchedBridgeSourceIndices) {
-                    !fetchedBridgeSourceIndices.add(srcIdx)
+                val shouldFetch = synchronized(fetchedBridgeSourceIndices) {
+                    if (srcIdx in fetchedBridgeSourceIndices || srcIdx in inFlightBridgeSourceIndices) {
+                        false
+                    } else {
+                        inFlightBridgeSourceIndices.add(srcIdx)
+                    }
                 }
-                if (alreadyFetched) continue
-                val fetched = fetchBridgeForSource(gen, source, srcIdx)
-                if (fetched.isNotEmpty() && session.isActiveGeneration(gen)) {
+                if (!shouldFetch) continue
+                val fetched = try {
+                    fetchBridgeForSource(gen, source, srcIdx)
+                } finally {
+                    synchronized(fetchedBridgeSourceIndices) {
+                        inFlightBridgeSourceIndices.remove(srcIdx)
+                        if (session.isActiveGeneration(gen) && !Thread.currentThread().isInterrupted) {
+                            fetchedBridgeSourceIndices.add(srcIdx)
+                        }
+                    }
+                }
+                if (session.isActiveGeneration(gen)) {
                     val ranked = if (autoFailoverEnabled) healthTracker.rankCandidates(fetched) else fetched
                     mainHandler.post {
                         if (!session.isActiveGeneration(gen)) return@post
+                        val insertAt = candidates.size
                         for (c in ranked) {
                             if (candidates.none { it.url == c.url }) {
                                 candidates.add(c)
+                            }
+                        }
+                        if (awaitingBridgeFallback) {
+                            if (candidates.size > insertAt) {
+                                awaitingBridgeFallback = false
+                                candidateIndex = insertAt - 1
+                                tryNextCandidateOrFallback(gen, failoverReason = null)
+                            } else {
+                                val stillInFlight = synchronized(fetchedBridgeSourceIndices) {
+                                    inFlightBridgeSourceIndices.isNotEmpty()
+                                }
+                                if (!stillInFlight) {
+                                    awaitingBridgeFallback = false
+                                    tryBridgeFallbackAsync(gen, failoverReason = null)
+                                }
                             }
                         }
                     }
@@ -804,11 +881,173 @@ class TvPlayerManager(
     private fun cancelInFlightFallback() {
         pendingPrefetchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingPrefetchRunnable = null
+        pendingAutoRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingAutoRetryRunnable = null
+        awaitingBridgeFallback = false
+        formatProbeInFlight = false
+        synchronized(fetchedBridgeSourceIndices) { inFlightBridgeSourceIndices.clear() }
         currentFallbackFuture?.cancel(true)
         currentFallbackFuture = null
         prefetchFuture?.cancel(true)
         prefetchFuture = null
         activeBridgeCall.getAndSet(null)?.cancel()
+    }
+
+    private fun isFormatError(error: PlaybackException): Boolean = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> true
+        else -> false
+    }
+
+    private fun candidateFormatOf(cand: PlaybackCandidate): StreamFormat = when (cand) {
+        is PlaybackCandidate.DirectDashClearKey,
+        is PlaybackCandidate.DirectDashWidevine -> StreamFormat.DASH
+        is PlaybackCandidate.DirectHls,
+        is PlaybackCandidate.BridgeProxyHls -> StreamFormat.HLS
+        is PlaybackCandidate.DirectProgressive -> cand.format
+    }
+
+    private fun rebuildCandidateWithFormat(
+        cand: PlaybackCandidate,
+        targetFormat: StreamFormat,
+        newUrl: String
+    ): PlaybackCandidate = when (targetFormat) {
+        StreamFormat.HLS -> {
+            if (StreamResolver.isBridgeProxyUrl(newUrl)) {
+                PlaybackCandidate.BridgeProxyHls(
+                    url = newUrl,
+                    userAgent = cand.userAgent,
+                    cookie = cand.cookie,
+                    headers = cand.headers,
+                    sourceIndex = cand.sourceIndex,
+                    provider = cand.provider,
+                    title = cand.title
+                )
+            } else {
+                PlaybackCandidate.DirectHls(
+                    url = newUrl,
+                    userAgent = cand.userAgent,
+                    cookie = cand.cookie,
+                    headers = cand.headers,
+                    sourceIndex = cand.sourceIndex,
+                    provider = cand.provider,
+                    title = cand.title
+                )
+            }
+        }
+        StreamFormat.DASH -> {
+            val lic = when (cand) {
+                is PlaybackCandidate.DirectDashClearKey -> cand.licenseUrl
+                is PlaybackCandidate.DirectDashWidevine -> cand.licenseUrl
+                else -> ""
+            }
+            PlaybackCandidate.DirectDashClearKey(
+                url = newUrl,
+                licenseUrl = lic,
+                userAgent = cand.userAgent,
+                cookie = cand.cookie,
+                headers = cand.headers,
+                sourceIndex = cand.sourceIndex,
+                provider = cand.provider,
+                title = cand.title
+            )
+        }
+        StreamFormat.SMOOTH_STREAMING,
+        StreamFormat.MP4,
+        StreamFormat.PROGRESSIVE,
+        StreamFormat.RTSP,
+        StreamFormat.AUTO -> PlaybackCandidate.DirectProgressive(
+            url = newUrl,
+            userAgent = cand.userAgent,
+            cookie = cand.cookie,
+            headers = cand.headers,
+            sourceIndex = cand.sourceIndex,
+            provider = cand.provider,
+            format = targetFormat,
+            title = cand.title
+        )
+    }
+
+    private fun probeAndRetryAlternateFormatAsync(
+        gen: Long,
+        cand: PlaybackCandidate,
+        originalReason: String
+    ) {
+        val currentFmt = candidateFormatOf(cand)
+        triedFormatsForCurrent.add(currentFmt)
+        formatProbeInFlight = true
+        ioExecutor.execute {
+            var sniffedFormat: StreamFormat? = null
+            var finalUrl = cand.url
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(cand.url)
+                    .get()
+                    .header("Range", "bytes=0-1023")
+                    .header("User-Agent", cand.userAgent.ifBlank { "cnc-tv/1.0 (AndroidTV)" })
+                if (cand.cookie.isNotBlank()) {
+                    reqBuilder.header("Cookie", cand.cookie)
+                }
+                for ((k, v) in cand.headers) {
+                    if (!k.equals("User-Agent", ignoreCase = true) &&
+                        !k.equals("Cookie", ignoreCase = true) &&
+                        !k.equals("Range", ignoreCase = true) &&
+                        v.isNotEmpty()
+                    ) {
+                        reqBuilder.header(k, v)
+                    }
+                }
+                sharedOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    finalUrl = resp.request.url.toString()
+                    val contentType = resp.header("Content-Type").orEmpty()
+                    val buf = ByteArray(1024)
+                    var readTotal = 0
+                    resp.body?.byteStream()?.use { stream ->
+                        while (readTotal < buf.size) {
+                            val n = stream.read(buf, readTotal, buf.size - readTotal)
+                            if (n <= 0) break
+                            readTotal += n
+                        }
+                    }
+                    val prefix = if (readTotal == buf.size) buf else buf.copyOf(readTotal)
+                    sniffedFormat = StreamResolver.detectFormatFromProbe(contentType, prefix, finalUrl)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Format probe failed for ${cand.url}: ${e.message}")
+            }
+
+            mainHandler.post {
+                formatProbeInFlight = false
+                if (!session.isActiveGeneration(gen)) return@post
+                val fallbackOrder = when (currentFmt) {
+                    StreamFormat.HLS -> listOf(StreamFormat.PROGRESSIVE, StreamFormat.DASH)
+                    StreamFormat.DASH -> listOf(StreamFormat.HLS, StreamFormat.PROGRESSIVE)
+                    else -> listOf(StreamFormat.HLS, StreamFormat.DASH)
+                }
+                val chosen = listOfNotNull(sniffedFormat)
+                    .plus(fallbackOrder)
+                    .firstOrNull { it != StreamFormat.AUTO && it !in triedFormatsForCurrent }
+                if (chosen != null) {
+                    triedFormatsForCurrent.add(chosen)
+                    hlsChunklessDisabledForCurrent = (chosen == StreamFormat.HLS)
+                    val retried = rebuildCandidateWithFormat(cand, chosen, finalUrl)
+                    activeCandidate = retried
+                    Log.w(TAG, "Retrying ${cand.url} with alternate format $chosen (sniffed=$sniffedFormat)")
+                    prepareWithExoPlayer(retried, forceWidevineL3 = true)
+                } else {
+                    healthTracker.recordCandidateOutcome(cand, succeeded = false)
+                    if (isManualLinkPinned) {
+                        listener.onPlaybackStateChanged(isBuffering = false, isPlaying = false)
+                        listener.onChannelFailed(friendlyFailureMessage())
+                    } else {
+                        tryNextCandidateOrFallback(gen, failoverReason = originalReason)
+                    }
+                }
+            }
+        }
     }
 
     private fun isDrmError(error: PlaybackException): Boolean = when (error.errorCode) {
@@ -890,7 +1129,7 @@ class TvPlayerManager(
                 .get()
                 .header("User-Agent", "cnc-tv/1.0 (AndroidTV)")
                 .build()
-            call = fastOkHttpClient.newCall(req)
+            call = sharedOkHttpClient.newCall(req)
             activeBridgeCall.set(call)
             call.execute().use { resp ->
                 if (resp.isSuccessful && session.isActiveGeneration(gen)) {
@@ -914,11 +1153,51 @@ class TvPlayerManager(
     private fun tryBridgeFallbackAsync(gen: Long, failoverReason: String? = null) {
         val channel = activeChannel ?: return
         var sourceIdx = session.nextBridgeSourceIndex(gen)
-        while (sourceIdx >= 0 && synchronized(fetchedBridgeSourceIndices) { sourceIdx in fetchedBridgeSourceIndices }) {
+        while (sourceIdx >= 0 && synchronized(fetchedBridgeSourceIndices) {
+                sourceIdx in fetchedBridgeSourceIndices || sourceIdx in inFlightBridgeSourceIndices
+            }
+        ) {
             sourceIdx = session.nextBridgeSourceIndex(gen)
         }
         if (sourceIdx < 0) {
+            val waitingForPrefetch = synchronized(fetchedBridgeSourceIndices) {
+                inFlightBridgeSourceIndices.isNotEmpty()
+            }
+            if (waitingForPrefetch) {
+                awaitingBridgeFallback = true
+                listener.onPlaybackStateChanged(isBuffering = true, isPlaying = false)
+                Log.d(TAG, "Waiting for in-flight bridge prefetch before reporting failure")
+                return
+            }
+            awaitingBridgeFallback = false
             cancelStallWatchdog()
+            val permanentClientError = HttpStatusHelper.isNonRetryableClientStatus(lastHttpStatusCode)
+            if (!isManualLinkPinned &&
+                !isStoppedForBackground &&
+                !isUserPaused &&
+                !permanentClientError &&
+                autoRetryCount < MAX_AUTO_RETRIES
+            ) {
+                autoRetryCount++
+                val delayMs = autoRetryCount * 1_500L
+                val chToRetry = channel
+                val prefProv = activePreferredProvider
+                val prefLang = activePreferredLangName
+                val maxH = activeMaxHeight
+                val prefLink = activePreferredLinkUrl
+                listener.onPlaybackStateChanged(isBuffering = true, isPlaying = false)
+                listener.onSourceInfoChanged("Reconnecting ($autoRetryCount/$MAX_AUTO_RETRIES)...")
+                pendingAutoRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    pendingAutoRetryRunnable = null
+                    if (session.isActiveGeneration(gen) && !isStoppedForBackground && !isUserPaused) {
+                        playChannelInternal(chToRetry, prefProv, prefLang, maxH, prefLink)
+                    }
+                }
+                pendingAutoRetryRunnable = r
+                mainHandler.postDelayed(r, delayMs)
+                return
+            }
             listener.onPlaybackStateChanged(isBuffering = false, isPlaying = false)
             listener.onChannelFailed(friendlyFailureMessage())
             if (HttpStatusHelper.isStaleAuthStatus(lastHttpStatusCode)) {
@@ -926,8 +1205,14 @@ class TvPlayerManager(
             }
             return
         }
-        synchronized(fetchedBridgeSourceIndices) { fetchedBridgeSourceIndices.add(sourceIdx) }
+        synchronized(fetchedBridgeSourceIndices) {
+            inFlightBridgeSourceIndices.add(sourceIdx)
+        }
         val source = channel.sources.getOrNull(sourceIdx) ?: run {
+            synchronized(fetchedBridgeSourceIndices) {
+                inFlightBridgeSourceIndices.remove(sourceIdx)
+                fetchedBridgeSourceIndices.add(sourceIdx)
+            }
             tryBridgeFallbackAsync(gen, failoverReason)
             return
         }
@@ -937,7 +1222,16 @@ class TvPlayerManager(
         }
         listener.onPlaybackStateChanged(isBuffering = true, isPlaying = false)
         currentFallbackFuture = ioExecutor.submit {
-            val bridgeCandidates = fetchBridgeForSource(gen, source, sourceIdx)
+            val bridgeCandidates = try {
+                fetchBridgeForSource(gen, source, sourceIdx)
+            } finally {
+                synchronized(fetchedBridgeSourceIndices) {
+                    inFlightBridgeSourceIndices.remove(sourceIdx)
+                    if (session.isActiveGeneration(gen)) {
+                        fetchedBridgeSourceIndices.add(sourceIdx)
+                    }
+                }
+            }
             mainHandler.post {
                 if (!session.isActiveGeneration(gen)) return@post
                 if (bridgeCandidates.isEmpty()) {
@@ -951,6 +1245,7 @@ class TvPlayerManager(
                         }
                     }
                     if (candidates.size > insertAt) {
+                        awaitingBridgeFallback = false
                         candidateIndex = insertAt - 1
                         tryNextCandidateOrFallback(gen, failoverReason = null)
                     } else {
@@ -992,6 +1287,8 @@ class TvPlayerManager(
         dashHttp1FallbackForCurrent = false
         hlsChunklessDisabledForCurrent = false
         zeeTokenRetriedForCurrent = false
+        formatProbeInFlight = false
+        triedFormatsForCurrent.clear()
         candidateStartUptimeMs = SystemClock.uptimeMillis()
         val label = StreamResolver.displayLabel(cand, candidateIndex)
         listener.onSourceInfoChanged(label)
@@ -1688,11 +1985,12 @@ class TvPlayerManager(
 
     companion object {
         private const val TAG = "CncTvPlayer"
-        private const val CONNECT_TIMEOUT_MS = 3_500L
-        private const val DASH_CONNECT_TIMEOUT_MS = 10_000L
-        private const val BRIDGE_CONNECT_TIMEOUT_MS = 16_000L
-        private const val REBUFFER_TIMEOUT_MS = 3_500L
-        private const val BRIDGE_REBUFFER_TIMEOUT_MS = 8_000L
+        private const val CONNECT_TIMEOUT_MS = 8_000L
+        private const val DASH_CONNECT_TIMEOUT_MS = 12_000L
+        private const val BRIDGE_CONNECT_TIMEOUT_MS = 18_000L
+        private const val REBUFFER_TIMEOUT_MS = 10_000L
+        private const val BRIDGE_REBUFFER_TIMEOUT_MS = 14_000L
+        private const val MAX_AUTO_RETRIES = 2
         private const val PREFETCH_DELAY_MS = 800L
         private const val FAILOVER_MIN_RETRY_COUNT = 1
         private const val DASH_MIN_RETRY_COUNT = 3

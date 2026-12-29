@@ -256,6 +256,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     private var isInPipMode: Boolean = false
     private var hasVideoFrameVisible: Boolean = false
     private var channelFailedShowing: Boolean = false
+    private var errorToastActive: Boolean = false
 
     private val hideGestureOsdRunnable = Runnable {
         gestureOsd.visibility = View.GONE
@@ -278,6 +279,14 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
     }
 
     private val hideToastRunnable = Runnable {
+        errorToastActive = false
+        toastBadge.visibility = View.GONE
+    }
+
+    private fun hideErrorToast() {
+        if (!errorToastActive) return
+        errorToastActive = false
+        mainHandler.removeCallbacks(hideToastRunnable)
         toastBadge.visibility = View.GONE
     }
 
@@ -1365,6 +1374,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
 
     private fun hideLoadingBackdrop() {
         hasVideoFrameVisible = true
+        channelFailedShowing = false
+        hideErrorToast()
         bufferingSpinner.visibility = View.GONE
         if (loadingOverlay.visibility != View.VISIBLE) return
         loadingOverlay.animate()
@@ -2210,7 +2221,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
                     activeZapList.indexOfFirst { it.normalizedName == currentChannel?.normalizedName }
                         .coerceAtLeast(0)
                 }
-                val rowHalfPx = (31f * resources.displayMetrics.density).roundToInt()
+                val rowHalfPx = (35f * resources.displayMetrics.density).roundToInt()
                 if (isPhonePortrait()) {
                     portraitRecyclerView.adapter = channelAdapter
                     val lm = portraitRecyclerView.layoutManager as? LinearLayoutManager
@@ -2384,7 +2395,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
     }
 
-    private fun showToast(msg: String) {
+    private fun showToast(msg: String, isError: Boolean = false) {
+        errorToastActive = isError
         mainHandler.removeCallbacks(hideToastRunnable)
         toastBadge.text = msg
         toastBadge.visibility = View.VISIBLE
@@ -2574,6 +2586,7 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         }
         if (isPlaying || isBuffering) {
             channelFailedShowing = false
+            if (isPlaying) hideErrorToast()
         }
         if (!hasVideoFrameVisible) {
             bufferingSpinner.visibility = View.GONE
@@ -2694,8 +2707,8 @@ class MainActivity : Activity(), TvPlayerManager.Listener, StreamRecorder.Listen
         loadingSpinner.visibility = View.GONE
         if (!hasVideoFrameVisible) {
             showLoadingBackdrop(currentChannel, clean, showSpinner = false)
+            showToast(clean, isError = true)
         }
-        showToast(clean)
     }
 
     override fun onStaleLinkDetected(channel: Channel, httpStatus: Int) {

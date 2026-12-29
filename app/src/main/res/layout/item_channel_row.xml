@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="62dp"
+    android:layout_height="70dp"
     android:layout_marginBottom="6dp"
     android:background="@drawable/bg_channel_row"
     android:clickable="true"
@@ -10,7 +10,9 @@
     android:longClickable="true"
     android:orientation="horizontal"
     android:paddingStart="12dp"
-    android:paddingEnd="16dp">
+    android:paddingTop="6dp"
+    android:paddingEnd="16dp"
+    android:paddingBottom="6dp">
 
     <View
         android:id="@+id/channelLiveDot"
@@ -44,7 +46,10 @@
         android:layout_height="wrap_content"
         android:layout_weight="1"
         android:duplicateParentState="true"
-        android:orientation="vertical">
+        android:gravity="center_vertical"
+        android:orientation="vertical"
+        android:paddingTop="1dp"
+        android:paddingBottom="1dp">
 
         <TextView
             android:id="@+id/channelName"
@@ -53,23 +58,26 @@
             android:duplicateParentState="true"
             android:ellipsize="end"
             android:fontFamily="@font/google_sans"
+            android:includeFontPadding="false"
             android:maxLines="1"
             android:text="Channel Name"
             android:textColor="#FFFFFF"
-            android:textSize="17sp"
+            android:textSize="16sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/channelMeta"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
             android:duplicateParentState="true"
             android:ellipsize="end"
             android:fontFamily="@font/google_sans"
+            android:includeFontPadding="false"
             android:maxLines="1"
             android:text="Sports • Hindi"
-            android:textColor="#99FFFFFF"
-            android:textSize="13sp" />
+            android:textColor="#B0FFFFFF"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <TextView
